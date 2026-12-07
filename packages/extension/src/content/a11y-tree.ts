@@ -1,0 +1,746 @@
+/**
+ * Compact accessibility tree for agents (`read_page`).
+ *
+ * Produces one short, indented line per meaningful node, e.g.
+ *
+ *   [ref_1] navigation
+ *     [ref_2] link "Home"
+ *   [ref_3] heading "Checkout"
+ *   [ref_4] textbox "Email" value="a@b.com"
+ *   [ref_5] button "Submit"
+ *
+ * Decisions that matter:
+ *
+ * - Open shadow roots and same-origin iframes are traversed; cross-origin
+ *   frames are skipped silently (they throw on `contentDocument`).
+ * - Hidden nodes (`display:none`, `visibility:hidden`, `aria-hidden="true"`,
+ *   `hidden`, `inert`, script/style/template…) are not visited at all.
+ * - Password inputs are never read: their value is always `[password redacted]`.
+ * - `maxDepth` / `maxChars` bound the output; `truncated` reports a cut.
+ */
+
+import { OVERLAY_ATTR, OVERLAY_ROOT_ID } from './overlay';
+import { refRegistry, type RefRegistry } from './refs';
+
+export interface A11yTreeOptions {
+  /** Emit only interactive elements (form controls, links, buttons…). */
+  interactiveOnly?: boolean;
+  /** Maximum nesting depth below the traversal root. Default 15. */
+  maxDepth?: number;
+  /** Maximum characters in `tree`. Default 24000. */
+  maxChars?: number;
+  /** Scope the traversal to the subtree of this ref. */
+  ref?: string;
+  /** Registry used to mint/read refs. Defaults to the shared singleton. */
+  registry?: RefRegistry;
+}
+
+export interface A11yTreeResult {
+  tree: string;
+  refCount: number;
+  truncated: boolean;
+}
+
+const DEFAULT_MAX_DEPTH = 15;
+const DEFAULT_MAX_CHARS = 24_000;
+const MAX_TEXT_CHARS = 200;
+const INDENT = '  ';
+
+const ELEMENT_NODE = 1;
+const TEXT_NODE = 3;
+const DOCUMENT_NODE = 9;
+const FRAGMENT_NODE = 11;
+
+/** Tags that never carry user-visible content or controls. */
+const SKIPPED_TAGS = new Set([
+  'SCRIPT',
+  'STYLE',
+  'NOSCRIPT',
+  'TEMPLATE',
+  'HEAD',
+  'META',
+  'LINK',
+  'TITLE',
+  'BASE',
+  'BR',
+]);
+
+/** Roles whose elements get a ref even without `interactiveOnly`. */
+const REF_ROLES = new Set([
+  'button',
+  'checkbox',
+  'combobox',
+  'heading',
+  'img',
+  'link',
+  'listbox',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'option',
+  'radio',
+  'searchbox',
+  'slider',
+  'spinbutton',
+  'switch',
+  'tab',
+  'textbox',
+  'treeitem',
+  'navigation',
+  'main',
+  'form',
+  'dialog',
+  'region',
+  'search',
+  'banner',
+  'contentinfo',
+  'complementary',
+  'list',
+  'table',
+  'figure',
+  'progressbar',
+  'meter',
+  'status',
+  'tabpanel',
+]);
+
+/** Roles that produce a line in the output at all. */
+const EMITTED_ROLES = new Set([...REF_ROLES, 'iframe', 'separator', 'group', 'toolbar', 'menu']);
+
+const INTERACTIVE_ROLES = new Set([
+  'button',
+  'checkbox',
+  'combobox',
+  'gridcell',
+  'link',
+  'listbox',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'option',
+  'radio',
+  'searchbox',
+  'slider',
+  'spinbutton',
+  'switch',
+  'tab',
+  'textbox',
+  'treeitem',
+]);
+
+const HEADING_TAGS: Record<string, number> = {
+  H1: 1,
+  H2: 2,
+  H3: 3,
+  H4: 4,
+  H5: 5,
+  H6: 6,
+};
+
+const ARIA_STATE_ATTRS = [
+  'aria-expanded',
+  'aria-checked',
+  'aria-selected',
+  'aria-pressed',
+  'aria-current',
+  'aria-level',
+  'aria-valuenow',
+  'aria-valuemin',
+  'aria-valuemax',
+  'aria-required',
+  'aria-invalid',
+  'aria-disabled',
+] as const;
+
+/** Collapse runs of whitespace (including newlines) into single spaces. */
+function collapse(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function quote(value: string): string {
+  return JSON.stringify(value);
+}
+
+function inputRole(el: Element): string | undefined {
+  const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+  switch (type) {
+    case 'hidden':
+      return undefined;
+    case 'button':
+    case 'submit':
+    case 'reset':
+    case 'image':
+    case 'file':
+      return 'button';
+    case 'checkbox':
+      return 'checkbox';
+    case 'radio':
+      return 'radio';
+    case 'range':
+      return 'slider';
+    case 'number':
+      return 'spinbutton';
+    case 'search':
+      return 'searchbox';
+    default:
+      return 'textbox';
+  }
+}
+
+/** Implicit (or explicit) ARIA role for an element. */
+export function getRole(el: Element): string | undefined {
+  const explicit = el.getAttribute('role');
+  if (explicit !== null) {
+    const first = explicit.trim().toLowerCase().split(/\s+/)[0];
+    if (first !== undefined && first !== '') {
+      return first;
+    }
+  }
+
+  switch (el.tagName) {
+    case 'A':
+    case 'AREA':
+      return el.hasAttribute('href') ? 'link' : undefined;
+    case 'BUTTON':
+    case 'SUMMARY':
+      return 'button';
+    case 'INPUT':
+      return inputRole(el);
+    case 'SELECT': {
+      const select = el as HTMLSelectElement;
+      return select.multiple || select.size > 1 ? 'listbox' : 'combobox';
+    }
+    case 'TEXTAREA':
+      return 'textbox';
+    case 'H1':
+    case 'H2':
+    case 'H3':
+    case 'H4':
+    case 'H5':
+    case 'H6':
+      return 'heading';
+    case 'IMG':
+      return 'img';
+    case 'NAV':
+      return 'navigation';
+    case 'MAIN':
+      return 'main';
+    case 'FORM':
+      return 'form';
+    case 'DIALOG':
+      return 'dialog';
+    case 'UL':
+    case 'OL':
+      return 'list';
+    case 'LI':
+      return 'listitem';
+    case 'TABLE':
+      return 'table';
+    case 'TR':
+      return 'row';
+    case 'TD':
+      return 'cell';
+    case 'TH':
+      return 'columnheader';
+    case 'IFRAME':
+    case 'FRAME':
+      return 'iframe';
+    case 'HEADER':
+      return 'banner';
+    case 'FOOTER':
+      return 'contentinfo';
+    case 'ASIDE':
+      return 'complementary';
+    case 'SECTION':
+      return el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')
+        ? 'region'
+        : undefined;
+    case 'PROGRESS':
+      return 'progressbar';
+    case 'METER':
+      return 'meter';
+    case 'OUTPUT':
+      return 'status';
+    case 'FIGURE':
+      return 'figure';
+    case 'HR':
+      return 'separator';
+    case 'DETAILS':
+      return 'group';
+    case 'P':
+    case 'DIV':
+    case 'SPAN':
+      return el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')
+        ? 'group'
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** Heading level for `heading` elements. */
+function headingLevel(el: Element): number | undefined {
+  const tagLevel = HEADING_TAGS[el.tagName];
+  if (tagLevel !== undefined) {
+    return tagLevel;
+  }
+  const aria = Number.parseInt(el.getAttribute('aria-level') ?? '', 10);
+  return Number.isFinite(aria) && aria > 0 ? aria : undefined;
+}
+
+/** Roles whose accessible name legitimately comes from their text content. */
+const NAME_FROM_CONTENT_ROLES = new Set([
+  'button',
+  'link',
+  'heading',
+  'listitem',
+  'cell',
+  'columnheader',
+  'rowheader',
+  'option',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'radio',
+  'checkbox',
+  'switch',
+  'treeitem',
+  'status',
+  'tooltip',
+  'group',
+]);
+
+export interface AccessibleNameOptions {
+  /**
+   * Fall back to the element's text content. Default `true`; the a11y tree
+   * turns it off for landmarks so `<main>` does not become a 2000-character
+   * name.
+   */
+  textFallback?: boolean;
+}
+
+/** Accessible name, following the ARIA precedence order roughly. */
+export function getAccessibleName(
+  el: Element,
+  options: AccessibleNameOptions = {},
+): string {
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy !== null && labelledBy.trim() !== '') {
+    const doc = el.ownerDocument;
+    const parts = labelledBy
+      .split(/\s+/)
+      .map((id) => collapse(doc.getElementById(id)?.textContent ?? ''))
+      .filter((part) => part !== '');
+    if (parts.length > 0) {
+      return parts.join(' ');
+    }
+  }
+
+  const ariaLabel = collapse(el.getAttribute('aria-label') ?? '');
+  if (ariaLabel !== '') {
+    return ariaLabel;
+  }
+
+  const tag = el.tagName;
+
+  if (tag === 'IMG' || tag === 'AREA') {
+    const alt = collapse(el.getAttribute('alt') ?? '');
+    if (alt !== '') {
+      return alt;
+    }
+  }
+
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+    const labels = (el as HTMLInputElement).labels;
+    if (labels !== null && labels !== undefined && labels.length > 0) {
+      const text = collapse(
+        Array.from(labels)
+          .map((label) => label.textContent ?? '')
+          .join(' '),
+      );
+      if (text !== '') {
+        return text;
+      }
+    }
+
+    const id = el.getAttribute('id');
+    if (id !== null && id !== '') {
+      const doc = el.ownerDocument;
+      const explicitLabel = Array.from(doc.querySelectorAll('label[for]')).find(
+        (label) => label.getAttribute('for') === id,
+      );
+      if (explicitLabel !== undefined) {
+        const text = collapse(explicitLabel.textContent ?? '');
+        if (text !== '') {
+          return text;
+        }
+      }
+    }
+
+    if (tag === 'INPUT') {
+      const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+      if (type === 'submit' || type === 'button' || type === 'reset') {
+        const valueName = collapse(el.getAttribute('value') ?? '');
+        if (valueName !== '') {
+          return valueName;
+        }
+      }
+    }
+
+    const placeholder = collapse(el.getAttribute('placeholder') ?? '');
+    if (placeholder !== '') {
+      return placeholder;
+    }
+  }
+
+  const title = collapse(el.getAttribute('title') ?? '');
+  if (title !== '') {
+    return title;
+  }
+
+  return options.textFallback === false ? '' : collapse(el.textContent ?? '');
+}
+
+/** True when the element is a form control / link / focusable widget. */
+export function isInteractiveElement(el: Element): boolean {
+  const role = getRole(el);
+  if (role !== undefined && INTERACTIVE_ROLES.has(role)) {
+    return true;
+  }
+  const tabindex = el.getAttribute('tabindex');
+  if (tabindex !== null && tabindex !== '-1') {
+    return true;
+  }
+  const editable = el.getAttribute('contenteditable');
+  return editable === '' || editable === 'true';
+}
+
+/** True when the element or an ancestor-level rule marks it hidden. */
+function isHidden(el: Element): boolean {
+  if (SKIPPED_TAGS.has(el.tagName) || el.hasAttribute('hidden') || el.hasAttribute('inert')) {
+    return true;
+  }
+  if (el.getAttribute('aria-hidden') === 'true') {
+    return true;
+  }
+  if (el.id === OVERLAY_ROOT_ID || el.hasAttribute(OVERLAY_ATTR)) {
+    return true;
+  }
+  if (el.tagName === 'INPUT' && (el.getAttribute('type') ?? '').toLowerCase() === 'hidden') {
+    return true;
+  }
+
+  const view = el.ownerDocument.defaultView;
+  if (view === null) {
+    return false;
+  }
+  try {
+    const style = view.getComputedStyle(el);
+    return (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Value/state suffixes for a control, with passwords always redacted. */
+function describeState(el: Element): string[] {
+  const parts: string[] = [];
+  const tag = el.tagName;
+
+  if (tag === 'INPUT') {
+    const input = el as HTMLInputElement;
+    const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+    if (type === 'password') {
+      // SECURITY: never touch `input.value` for password fields.
+      parts.push(`value=${quote('[password redacted]')}`);
+    } else if (type === 'checkbox' || type === 'radio') {
+      parts.push(`checked=${String(input.checked)}`);
+    } else if (type !== 'hidden' && type !== 'file' && input.value !== '') {
+      parts.push(`value=${quote(input.value)}`);
+    }
+  } else if (tag === 'TEXTAREA') {
+    const value = (el as HTMLTextAreaElement).value;
+    if (value !== '') {
+      parts.push(`value=${quote(value)}`);
+    }
+  } else if (tag === 'SELECT') {
+    const select = el as HTMLSelectElement;
+    if (select.multiple) {
+      const selected = Array.from(select.options)
+        .filter((option) => option.selected)
+        .map((option) => option.value);
+      if (selected.length > 0) {
+        parts.push(`selected=${JSON.stringify(selected)}`);
+      }
+    } else if (select.value !== '') {
+      parts.push(`value=${quote(select.value)}`);
+    }
+  }
+
+  for (const attr of ARIA_STATE_ATTRS) {
+    const value = el.getAttribute(attr);
+    if (value !== null && value !== '') {
+      parts.push(`${attr.slice('aria-'.length)}=${quote(value)}`);
+    }
+  }
+
+  if (el.hasAttribute('disabled')) {
+    parts.push('disabled');
+  }
+  if (el.hasAttribute('readonly')) {
+    parts.push('readonly');
+  }
+  if (el.hasAttribute('required')) {
+    parts.push('required');
+  }
+
+  return parts;
+}
+
+/** Walk all elements below `root` (light DOM, open shadow roots, iframes). */
+export function collectElements(root: Document | Element): Element[] {
+  const found: Element[] = [];
+
+  const visit = (node: Node): void => {
+    if (node.nodeType === ELEMENT_NODE) {
+      const el = node as Element;
+      if (isHidden(el)) {
+        return;
+      }
+      found.push(el);
+
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        const frame = el as HTMLIFrameElement;
+        try {
+          const doc = frame.contentDocument;
+          if (doc?.documentElement) {
+            visit(doc.documentElement);
+          }
+        } catch {
+          // Cross-origin frame: not readable from this content script.
+        }
+        return;
+      }
+
+      const shadow = el.shadowRoot;
+      if (shadow !== null) {
+        for (const child of Array.from(shadow.childNodes)) {
+          visit(child);
+        }
+        return;
+      }
+    }
+
+    if (node.nodeType === DOCUMENT_NODE) {
+      const doc = node as Document;
+      const base = doc.body ?? doc.documentElement;
+      if (base !== null) {
+        visit(base);
+      }
+      return;
+    }
+
+    if (node.nodeType === ELEMENT_NODE || node.nodeType === FRAGMENT_NODE) {
+      for (const child of Array.from(node.childNodes)) {
+        visit(child);
+      }
+    }
+  };
+
+  visit(root);
+  return found;
+}
+
+interface TraversalContext {
+  registry: RefRegistry;
+  interactiveOnly: boolean;
+  maxDepth: number;
+  maxChars: number;
+  lines: string[];
+  chars: number;
+  refCount: number;
+  truncated: boolean;
+}
+
+/**
+ * Build the compact tree. Throws when `options.ref` no longer resolves (the
+ * caller turns that into an `INVALID_ARGS` tool error).
+ */
+export function buildA11yTree(
+  root: Document | Element,
+  options: A11yTreeOptions = {},
+): A11yTreeResult {
+  const registry = options.registry ?? refRegistry;
+  const interactiveOnly = options.interactiveOnly ?? false;
+  const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
+  const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
+
+  let scope: Element;
+  if (options.ref !== undefined) {
+    const resolved = registry.resolve(options.ref);
+    if (resolved === null) {
+      throw new Error(`ref not found: ${options.ref}`);
+    }
+    scope = resolved;
+  } else if (root.nodeType === DOCUMENT_NODE) {
+    const doc = root as Document;
+    scope = doc.body ?? doc.documentElement;
+  } else {
+    scope = root as Element;
+  }
+
+  const ctx: TraversalContext = {
+    registry,
+    interactiveOnly,
+    maxDepth,
+    maxChars,
+    lines: [],
+    chars: 0,
+    refCount: 0,
+    truncated: false,
+  };
+
+  const emit = (line: string): boolean => {
+    const cost = line.length + 1;
+    if (ctx.chars + cost > ctx.maxChars) {
+      ctx.truncated = true;
+      return false;
+    }
+    ctx.lines.push(line);
+    ctx.chars += cost;
+    return true;
+  };
+
+  const visitChildren = (parent: Node, depth: number): boolean => {
+    for (const child of Array.from(parent.childNodes)) {
+      if (!visit(child, depth)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const visit = (node: Node, depth: number): boolean => {
+    if (node.nodeType === TEXT_NODE) {
+      if (depth > ctx.maxDepth) {
+        ctx.truncated = true;
+        return true;
+      }
+      if (ctx.interactiveOnly) {
+        return true;
+      }
+      const text = collapse(node.nodeValue ?? '');
+      if (text === '') {
+        return true;
+      }
+      // A <label>'s text is already the control's accessible name.
+      if (node.parentElement?.tagName === 'LABEL') {
+        return true;
+      }
+      const shown = text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}...` : text;
+      return emit(`${INDENT.repeat(Math.max(0, depth - 1))}text ${quote(shown)}`);
+    }
+
+    if (node.nodeType === DOCUMENT_NODE || node.nodeType === FRAGMENT_NODE) {
+      return visitChildren(node, depth);
+    }
+
+    if (node.nodeType !== ELEMENT_NODE) {
+      return true;
+    }
+
+    const el = node as Element;
+    if (isHidden(el)) {
+      return true;
+    }
+    if (depth > ctx.maxDepth) {
+      ctx.truncated = true;
+      return true;
+    }
+
+    const role = getRole(el);
+    const interactive = isInteractiveElement(el);
+    const shouldEmit =
+      role !== undefined &&
+      EMITTED_ROLES.has(role) &&
+      (!ctx.interactiveOnly || interactive);
+
+    let name = '';
+    if (shouldEmit && role !== undefined) {
+      name = getAccessibleName(el, {
+        textFallback: NAME_FROM_CONTENT_ROLES.has(role),
+      });
+      const wantsRef = interactive || (!ctx.interactiveOnly && REF_ROLES.has(role));
+      const ref = wantsRef ? ctx.registry.assign(el) : null;
+      if (ref !== null) {
+        ctx.refCount += 1;
+      }
+
+      const level = role === 'heading' ? headingLevel(el) : undefined;
+      const segments: string[] = [];
+      if (ref !== null) {
+        segments.push(`[${ref}]`);
+      }
+      segments.push(role);
+      if (name !== '') {
+        segments.push(quote(name));
+      }
+      if (level !== undefined) {
+        segments.push(`level=${level}`);
+      }
+      segments.push(...describeState(el));
+
+      const line = `${INDENT.repeat(Math.max(0, depth - 1))}${segments.join(' ')}`;
+      if (!emit(line)) {
+        return false;
+      }
+    }
+
+    const nextDepth = depth + 1;
+
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      const frame = el as HTMLIFrameElement;
+      let frameDoc: Document | null = null;
+      try {
+        frameDoc = frame.contentDocument;
+      } catch {
+        frameDoc = null;
+      }
+      if (frameDoc?.documentElement) {
+        return visit(frameDoc.documentElement, nextDepth);
+      }
+      return true;
+    }
+
+    const shadow = el.shadowRoot;
+    if (shadow !== null) {
+      return visitChildren(shadow, nextDepth);
+    }
+
+    // Skip text nodes that merely repeat the element's accessible name
+    // (`<button>Submit</button>` should not print `button "Submit"` and `text
+    // "Submit"`).
+    for (const child of Array.from(el.childNodes)) {
+      if (child.nodeType === TEXT_NODE && collapse(child.nodeValue ?? '') === name) {
+        continue;
+      }
+      if (!visit(child, nextDepth)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  visit(scope, 1);
+
+  return {
+    tree: ctx.lines.join('\n'),
+    refCount: ctx.refCount,
+    truncated: ctx.truncated,
+  };
+}

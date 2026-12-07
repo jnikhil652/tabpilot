@@ -1,0 +1,1090 @@
+/**
+ * `tabpilotd` — the local broker.
+ *
+ * Listens on a Unix domain socket (mode `0600`) and speaks NDJSON. A connected
+ * Chrome extension registers as a `host`; an MCP server or CLI registers as a
+ * `client` and gets a session with its own tab group. The daemon routes tool
+ * calls to the right browser, serializes per-tab work, enforces the blocklist and
+ * `eval_js` rules, holds the kill switch, offloads large results into the payload
+ * store and writes every attempt to the audit log.
+ *
+ * Nothing listens on the network. There is no TCP or HTTP path.
+ */
+
+import { randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+
+import {
+  type ApprovalResponseMessage,
+  checkEvalJsSafety,
+  createToolError,
+  encodeNdjson,
+  HelloMessageSchema,
+  isUrlBlocked,
+  NdjsonDecoder,
+  PROTOCOL_VERSION,
+  type TabPilotError,
+  TabPilotErrorCode,
+  TOOL_INPUT_SCHEMAS,
+  TOOL_NAMES,
+} from '@tabpilot/protocol';
+
+import { AuditLogger, type AuditStatus } from './audit.js';
+import { getAuditDir, getPayloadsDir, getPidPath, getSocketPath, ensurePrivateDir } from './paths.js';
+import { PayloadStore } from './payload-store.js';
+import { deriveBrowserId, SessionManager } from './sessions.js';
+
+export type KillSwitchReason = 'hotkey' | 'panel' | 'resume';
+export type ApprovalDecision = ApprovalResponseMessage['decision'];
+
+const TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(TOOL_NAMES);
+
+export interface DaemonOptions {
+  /** Defaults to `<home>/run.sock`. */
+  socketPath?: string;
+  /** Defaults to `<home>/daemon.pid`. */
+  pidPath?: string;
+  /** Defaults to `<home>/audit`. */
+  auditDir?: string;
+  /** Defaults to `<home>/payloads`. */
+  payloadsDir?: string;
+  /** Results over this size are replaced by a handle. Default 32 KiB. */
+  maxInlineBytes?: number;
+  /** Payload TTL. Default 30 minutes. */
+  payloadTtlMs?: number;
+  /** Collapsed-session cleanup delay. Default 10 minutes. */
+  sessionCleanupMs?: number;
+  /** Ring-buffer size for the in-memory audit feed. Default 200. */
+  auditRingSize?: number;
+  /** Extra blocked URL patterns on top of the built-in blocklist. */
+  blockedUrlPatterns?: string[];
+  /** How long to wait for a browser's `tool_result`. Default 120 s. */
+  toolTimeoutMs?: number;
+}
+
+interface Peer {
+  id: string;
+  socket: net.Socket;
+  decoder: NdjsonDecoder;
+  role?: 'host' | 'client';
+  sessionId?: string;
+  browserId?: string;
+  closed: boolean;
+}
+
+interface CallRecord {
+  key: string;
+  /** Client-facing correlation id. */
+  id: string;
+  sessionId: string;
+  agent: string;
+  tool: string;
+  args: Record<string, unknown>;
+  peer: Peer;
+  startedAt: number;
+  settled: boolean;
+}
+
+interface ToolResultPayload {
+  ok: boolean;
+  result?: unknown;
+  error?: TabPilotError;
+  _meta?: Record<string, unknown>;
+}
+
+interface PendingHostCall {
+  wireId: string;
+  host: Peer;
+  record: CallRecord;
+  resolve: (payload: ToolResultPayload) => void;
+  timer: NodeJS.Timeout;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function originOfUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  try {
+    return new URL(value).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseToolError(value: unknown): TabPilotError {
+  if (!isRecord(value)) {
+    return createToolError(
+      TabPilotErrorCode.INTERNAL_ERROR,
+      'browser returned an error without details — retry the call',
+    );
+  }
+
+  const code = typeof value['code'] === 'string' ? value['code'] : undefined;
+  const message =
+    typeof value['message'] === 'string' && value['message'] !== ''
+      ? value['message']
+      : 'the browser reported a failure — retry the call';
+
+  if (code !== undefined && (Object.values(TabPilotErrorCode) as string[]).includes(code)) {
+    return createToolError(code as TabPilotErrorCode, message);
+  }
+  return createToolError(
+    TabPilotErrorCode.INTERNAL_ERROR,
+    code === undefined ? message : `${code}: ${message}`,
+  );
+}
+
+type EventName = 'kill_switch' | 'session_update' | 'audit' | 'browser_list' | 'approval_pending';
+
+export class TabPilotDaemon {
+  readonly socketPath: string;
+  readonly pidPath: string;
+  readonly audit: AuditLogger;
+  readonly payloadStore: PayloadStore;
+  readonly sessions: SessionManager;
+
+  private readonly maxInlineBytes: number;
+  private readonly toolTimeoutMs: number;
+  private readonly blockedUrlPatterns: readonly string[];
+  private readonly peers = new Set<Peer>();
+  private readonly hosts = new Map<string, Peer>();
+  private readonly clients = new Map<string, Peer>();
+  private readonly inFlight = new Map<string, CallRecord>();
+  private readonly pendingHostCalls = new Map<string, PendingHostCall>();
+  private readonly approvalWaiters = new Map<string, (decision: ApprovalDecision) => void>();
+  private server?: net.Server;
+  private killSwitch = false;
+  private stopped = false;
+
+  constructor(options: DaemonOptions = {}) {
+    this.socketPath = options.socketPath ?? getSocketPath();
+    this.pidPath = options.pidPath ?? getPidPath();
+    this.maxInlineBytes = options.maxInlineBytes ?? 32_768;
+    this.toolTimeoutMs = options.toolTimeoutMs ?? 120_000;
+    this.blockedUrlPatterns = options.blockedUrlPatterns ?? [];
+
+    this.audit = new AuditLogger({
+      dir: options.auditDir ?? getAuditDir(),
+      ringSize: options.auditRingSize,
+    });
+    this.payloadStore = new PayloadStore({
+      dir: options.payloadsDir ?? getPayloadsDir(),
+      maxInlineBytes: this.maxInlineBytes,
+      ttlMs: options.payloadTtlMs,
+    });
+    this.sessions = new SessionManager({
+      cleanupDelayMs: options.sessionCleanupMs,
+      onStateChange: (change) => {
+        this.broadcastEvent('session_update', {
+          sessionId: change.session.sessionId,
+          state: change.state,
+          label: change.session.tabGroupLabel,
+          color: change.session.tabGroupColor,
+        });
+      },
+    });
+  }
+
+  get killSwitchActive(): boolean {
+    return this.killSwitch;
+  }
+
+  /** Start listening. Creates the private home dir, cleans stale sockets, writes the pid file. */
+  async start(): Promise<void> {
+    if (this.server !== undefined) {
+      return;
+    }
+    ensurePrivateDir(path.dirname(this.socketPath));
+    await this.clearStaleSocket(this.socketPath);
+
+    const server = net.createServer((socket) => {
+      this.handleConnection(socket);
+    });
+    this.server = server;
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (cause: Error): void => {
+        server.off('listening', onListening);
+        reject(cause);
+      };
+      const onListening = (): void => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(this.socketPath);
+    });
+
+    fs.chmodSync(this.socketPath, 0o600);
+    fs.writeFileSync(this.pidPath, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.chmodSync(this.pidPath, 0o600);
+  }
+
+  /** Close sockets, settle pending calls, clear timers, unlink socket and pid file. */
+  async stop(): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
+    this.stopped = true;
+
+    for (const call of this.inFlight.values()) {
+      this.finishCall(call, {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INTERNAL_ERROR,
+          'daemon is shutting down — retry the call',
+        ),
+      });
+    }
+
+    for (const pending of this.pendingHostCalls.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingHostCalls.clear();
+
+    for (const waiter of this.approvalWaiters.values()) {
+      waiter('deny');
+    }
+    this.approvalWaiters.clear();
+
+    for (const peer of this.peers) {
+      peer.closed = true;
+      try {
+        peer.socket.destroy();
+      } catch {
+        // Already gone.
+      }
+    }
+    this.peers.clear();
+    this.hosts.clear();
+    this.clients.clear();
+    this.sessions.dispose();
+
+    const server = this.server;
+    this.server = undefined;
+    if (server !== undefined) {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    }
+
+    fs.rmSync(this.socketPath, { force: true });
+    fs.rmSync(this.pidPath, { force: true });
+  }
+
+  /**
+   * Latch or release the stop-all switch. Every host and client gets a
+   * `kill_switch` event; while latched, in-flight and queued calls fail with
+   * `KILL_SWITCH_ACTIVE`.
+   */
+  setKillSwitch(active: boolean, reason?: KillSwitchReason): void {
+    this.killSwitch = active;
+    const effectiveReason: KillSwitchReason = reason ?? (active ? 'panel' : 'resume');
+    this.broadcastEvent('kill_switch', { active, reason: effectiveReason });
+
+    if (!active) {
+      return;
+    }
+
+    for (const call of this.inFlight.values()) {
+      this.finishCall(call, {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.KILL_SWITCH_ACTIVE,
+          'kill switch is on — resume from the side panel',
+        ),
+      });
+    }
+
+    for (const pending of this.pendingHostCalls.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingHostCalls.clear();
+  }
+
+  /** Await an extension approval decision for an `approval_request` id. */
+  waitForApproval(approvalId: string, timeoutMs = 120_000): Promise<ApprovalDecision> {
+    return new Promise<ApprovalDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        this.approvalWaiters.delete(approvalId);
+        resolve('deny');
+      }, timeoutMs);
+      timer.unref();
+
+      this.approvalWaiters.set(approvalId, (decision) => {
+        clearTimeout(timer);
+        this.approvalWaiters.delete(approvalId);
+        resolve(decision);
+      });
+    });
+  }
+
+  private handleConnection(socket: net.Socket): void {
+    if (this.stopped) {
+      socket.destroy();
+      return;
+    }
+
+    socket.setNoDelay(true);
+    const peer: Peer = {
+      id: `conn_${randomBytes(4).toString('hex')}`,
+      socket,
+      decoder: new NdjsonDecoder(),
+      closed: false,
+    };
+    this.peers.add(peer);
+
+    socket.on('data', (chunk: Buffer) => {
+      this.handleChunk(peer, chunk);
+    });
+    socket.on('error', () => {
+      this.dropPeer(peer);
+    });
+    socket.on('close', () => {
+      this.dropPeer(peer);
+    });
+  }
+
+  private handleChunk(peer: Peer, chunk: Buffer): void {
+    let messages: unknown[];
+    try {
+      messages = peer.decoder.push(chunk);
+    } catch {
+      // Invalid JSON is fatal for this connection per the protocol.
+      this.dropPeer(peer);
+      return;
+    }
+
+    for (const message of messages) {
+      try {
+        this.handleMessage(peer, message);
+      } catch (cause) {
+        console.error(`tabpilot: bad message from ${peer.id}: ${errorMessage(cause)}`);
+      }
+    }
+  }
+
+  private handleMessage(peer: Peer, message: unknown): void {
+    if (!isRecord(message)) {
+      this.dropPeer(peer);
+      return;
+    }
+
+    const type = message['type'];
+    if (type === 'hello') {
+      this.handleHello(peer, message);
+      return;
+    }
+    if (type === 'ping') {
+      this.send(peer, {
+        v: PROTOCOL_VERSION,
+        id: typeof message['id'] === 'string' ? message['id'] : randomUUID(),
+        type: 'pong',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (peer.role === undefined) {
+      this.dropPeer(peer);
+      return;
+    }
+
+    switch (type) {
+      case 'tool_call':
+        void this.handleToolCall(peer, message).catch((cause: unknown) => {
+          console.error(`tabpilot: tool call failed: ${errorMessage(cause)}`);
+        });
+        break;
+      case 'tool_result':
+        this.handleToolResult(peer, message);
+        break;
+      case 'event':
+        this.handleEvent(message);
+        break;
+      case 'approval_response':
+        this.handleApprovalResponse(message);
+        break;
+      case 'pong':
+        break;
+      default: {
+        const id = typeof message['id'] === 'string' ? message['id'] : undefined;
+        if (id !== undefined) {
+          this.send(peer, {
+            v: PROTOCOL_VERSION,
+            id,
+            type: 'tool_result',
+            sessionId: peer.sessionId ?? 'unknown',
+            ok: false,
+            error: createToolError(
+              TabPilotErrorCode.INVALID_ARGS,
+              `unknown message type "${String(type)}" — check the protocol version`,
+            ),
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  private handleHello(peer: Peer, raw: Record<string, unknown>): void {
+    if (peer.role !== undefined) {
+      // One handshake per connection.
+      this.dropPeer(peer);
+      return;
+    }
+
+    const id = typeof raw['id'] === 'string' ? raw['id'] : randomUUID();
+    const parsed = HelloMessageSchema.safeParse(raw);
+    if (!parsed.success) {
+      this.dropPeer(peer);
+      return;
+    }
+    const hello = parsed.data;
+
+    if (hello.role === 'host') {
+      const browser = hello.browser ?? 'chrome';
+      const profile = hello.profile ?? 'Default';
+      const browserId = hello.browserId ?? deriveBrowserId(browser, profile);
+      peer.role = 'host';
+      peer.browserId = browserId;
+
+      const previous = this.hosts.get(browserId);
+      if (previous !== undefined && previous !== peer) {
+        this.hosts.delete(browserId);
+        this.dropPeer(previous);
+      }
+      this.hosts.set(browserId, peer);
+      this.sessions.registerBrowser({
+        browserId,
+        browser,
+        profile,
+        extVersion: hello.extVersion,
+      });
+
+      this.send(peer, {
+        v: PROTOCOL_VERSION,
+        id,
+        type: 'hello_ack',
+        protocolVersion: PROTOCOL_VERSION,
+        browserId,
+        killSwitchActive: this.killSwitch,
+      });
+      return;
+    }
+
+    const agentName = hello.agentName ?? hello.sessionName ?? 'tabpilot-cli';
+    const session = this.sessions.createSession(agentName, {
+      sessionName: hello.sessionName,
+      connectionId: peer.id,
+    });
+    peer.role = 'client';
+    peer.sessionId = session.sessionId;
+    this.clients.set(session.sessionId, peer);
+
+    const ack: Record<string, unknown> = {
+      v: PROTOCOL_VERSION,
+      id,
+      type: 'hello_ack',
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: session.sessionId,
+      tabGroupLabel: session.tabGroupLabel,
+      tabGroupColor: session.tabGroupColor,
+      killSwitchActive: this.killSwitch,
+    };
+    const activeBrowser = this.sessions.getActiveBrowser(session.sessionId);
+    if (activeBrowser !== undefined) {
+      ack['browserId'] = activeBrowser;
+    }
+    this.send(peer, ack);
+  }
+
+  private async handleToolCall(peer: Peer, raw: Record<string, unknown>): Promise<void> {
+    const id = typeof raw['id'] === 'string' && raw['id'] !== '' ? raw['id'] : randomUUID();
+    const rawSessionId = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : peer.sessionId;
+
+    if (peer.role !== 'client' || peer.sessionId === undefined) {
+      this.sendResult(peer, id, rawSessionId ?? 'unknown', {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INVALID_ARGS,
+          'tool calls need a client hello first — reconnect with role "client"',
+        ),
+      });
+      return;
+    }
+
+    if (rawSessionId !== peer.sessionId) {
+      this.sendResult(peer, id, peer.sessionId, {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INVALID_ARGS,
+          'unknown session — reconnect with hello to get a new session id',
+        ),
+      });
+      return;
+    }
+
+    const tool = typeof raw['tool'] === 'string' ? raw['tool'] : '';
+    const args = isRecord(raw['args']) ? raw['args'] : {};
+    if (tool === '') {
+      this.sendResult(peer, id, peer.sessionId, {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INVALID_ARGS,
+          'missing tool name — pass "tool" with one of the supported tools',
+        ),
+      });
+      return;
+    }
+
+    const session = this.sessions.getSession(peer.sessionId);
+    const record: CallRecord = {
+      key: `${peer.sessionId}:${id}:${randomBytes(3).toString('hex')}`,
+      id,
+      sessionId: peer.sessionId,
+      agent: session?.agentName ?? 'unknown-agent',
+      tool,
+      args,
+      peer,
+      startedAt: Date.now(),
+      settled: false,
+    };
+    this.inFlight.set(record.key, record);
+
+    let payload: ToolResultPayload;
+    try {
+      payload = await this.runToolCall(record);
+    } catch (cause) {
+      payload = {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INTERNAL_ERROR,
+          `daemon error — ${errorMessage(cause)}`,
+        ),
+      };
+    }
+    this.finishCall(record, payload);
+  }
+
+  private async runToolCall(record: CallRecord): Promise<ToolResultPayload> {
+    if (!TOOL_NAME_SET.has(record.tool)) {
+      return this.invalidArgs(record.tool, `unknown tool "${record.tool}"`);
+    }
+
+    const tool = record.tool as (typeof TOOL_NAMES)[number];
+    const isLocalTool =
+      tool === 'list_browsers' || tool === 'select_browser' || tool === 'fetch_handle';
+
+    if (!isLocalTool && this.killSwitch) {
+      return this.killSwitchPayload();
+    }
+
+    const schema = TOOL_INPUT_SCHEMAS[tool];
+    const parsed = schema.safeParse(record.args);
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .map((issue) => `${issue.path.join('.') || 'args'}: ${issue.message}`)
+        .join('; ');
+      return this.invalidArgs(tool, detail);
+    }
+    const args: Record<string, unknown> = isRecord(parsed.data) ? parsed.data : {};
+
+    if (isLocalTool) {
+      return this.runLocalTool(tool, record, args);
+    }
+
+    const url = args['url'];
+    if (typeof url === 'string') {
+      const block = isUrlBlocked(url, this.blockedUrlPatterns);
+      if (block.blocked) {
+        return {
+          ok: false,
+          error: createToolError(
+            TabPilotErrorCode.BLOCKED_URL,
+            `url is blocked — open a different site${
+              block.matchedPattern === undefined ? '' : ` (matched ${block.matchedPattern})`
+            }`,
+          ),
+        };
+      }
+    }
+
+    if (tool === 'eval_js') {
+      const expression = args['expression'];
+      if (typeof expression === 'string') {
+        const candidateUrl = typeof args['url'] === 'string' ? args['url'] : undefined;
+        const sensitive =
+          candidateUrl !== undefined &&
+          isUrlBlocked(candidateUrl, this.blockedUrlPatterns).blocked;
+        const safety = checkEvalJsSafety(expression, sensitive);
+        if (!safety.allowed) {
+          return {
+            ok: false,
+            error: createToolError(
+              TabPilotErrorCode.INVALID_ARGS,
+              `${safety.reason ?? 'script is not allowed'} — rewrite the script and retry`,
+            ),
+          };
+        }
+      }
+    }
+
+    const browserId = this.sessions.getActiveBrowser(record.sessionId);
+    if (browserId === undefined || !this.hosts.has(browserId)) {
+      return {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.NO_BROWSER_CONNECTED,
+          'no browser connected — open Chrome with the TabPilot extension',
+        ),
+      };
+    }
+
+    const dispatch = (): Promise<ToolResultPayload> =>
+      this.dispatchToHost(record, browserId, tool, args);
+
+    const tabId = args['tabId'];
+    if (typeof tabId === 'number') {
+      return this.sessions.withTabLock(tabId, dispatch);
+    }
+    if (tool === 'resize_window') {
+      return this.sessions.withFocusLock(dispatch);
+    }
+    return dispatch();
+  }
+
+  private runLocalTool(
+    tool: 'list_browsers' | 'select_browser' | 'fetch_handle',
+    record: CallRecord,
+    args: Record<string, unknown>,
+  ): ToolResultPayload {
+    if (tool === 'list_browsers') {
+      const browsers = this.sessions.listBrowsers().map((browser) => ({
+        browserId: browser.browserId,
+        browser: browser.browser,
+        profile: browser.profile,
+        focused: browser.focused,
+        extVersion: browser.extVersion,
+      }));
+      return { ok: true, result: { browsers }, _meta: { untrusted: false } };
+    }
+
+    if (tool === 'select_browser') {
+      const browserId = args['browserId'];
+      if (typeof browserId !== 'string' || browserId === '') {
+        return this.invalidArgs(tool, 'browserId is required');
+      }
+      if (!this.sessions.listBrowsers().some((browser) => browser.browserId === browserId)) {
+        return this.invalidArgs(tool, `no connected browser "${browserId}" — call list_browsers`);
+      }
+      this.sessions.selectBrowser(record.sessionId, browserId);
+      return { ok: true, result: { browserId }, _meta: { untrusted: false } };
+    }
+
+    const handle = args['handle'];
+    if (typeof handle !== 'string' || handle === '') {
+      return this.invalidArgs(tool, 'handle is required');
+    }
+    const stored = this.payloadStore.get(handle);
+    if (stored === undefined) {
+      return this.invalidArgs(tool, 'unknown or expired handle — run the tool again');
+    }
+    const owner = stored.meta['sessionId'];
+    if (typeof owner === 'string' && owner !== record.sessionId) {
+      return this.invalidArgs(tool, 'handle belongs to another session');
+    }
+    return {
+      ok: true,
+      result: stored.data,
+      _meta: { untrusted: stored.meta['untrusted'] === true, handle },
+    };
+  }
+
+  private dispatchToHost(
+    record: CallRecord,
+    browserId: string,
+    tool: string,
+    args: Record<string, unknown>,
+  ): Promise<ToolResultPayload> {
+    const host = this.hosts.get(browserId);
+    if (host === undefined || host.closed) {
+      return Promise.resolve({
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.NO_BROWSER_CONNECTED,
+          'no browser connected — open Chrome with the TabPilot extension',
+        ),
+      });
+    }
+    if (this.killSwitch) {
+      return Promise.resolve(this.killSwitchPayload());
+    }
+
+    return new Promise<ToolResultPayload>((resolve) => {
+      const wireId = this.nextWireId(record.id);
+      const timer = setTimeout(() => {
+        this.pendingHostCalls.delete(wireId);
+        resolve({
+          ok: false,
+          error: createToolError(
+            TabPilotErrorCode.INTERNAL_ERROR,
+            'browser did not answer — check the TabPilot extension is connected',
+          ),
+        });
+      }, this.toolTimeoutMs);
+      timer.unref();
+
+      this.pendingHostCalls.set(wireId, { wireId, host, record, resolve, timer });
+      this.send(host, {
+        v: PROTOCOL_VERSION,
+        id: wireId,
+        type: 'tool_call',
+        sessionId: record.sessionId,
+        agentName: record.agent,
+        browserId,
+        tool,
+        args,
+      });
+    });
+  }
+
+  private handleToolResult(peer: Peer, raw: Record<string, unknown>): void {
+    if (peer.role !== 'host') {
+      return;
+    }
+    const id = raw['id'];
+    if (typeof id !== 'string') {
+      return;
+    }
+
+    const pending = this.pendingHostCalls.get(id);
+    if (pending === undefined) {
+      return;
+    }
+    this.pendingHostCalls.delete(id);
+    clearTimeout(pending.timer);
+
+    if (raw['ok'] !== true) {
+      pending.resolve({ ok: false, error: parseToolError(raw['error']) });
+      return;
+    }
+
+    const result = raw['result'];
+    const meta = isRecord(raw['_meta']) ? raw['_meta'] : {};
+    const bytes = this.payloadStore.bytesOf(result);
+
+    if (bytes > this.maxInlineBytes) {
+      const summary = summariseResult(pending.record.tool, result, bytes);
+      const stored = this.payloadStore.put(result, {
+        kind: 'tool_result',
+        mimeType: 'application/json',
+        summary,
+        tool: pending.record.tool,
+        sessionId: pending.record.sessionId,
+        untrusted: meta['untrusted'] === true,
+      });
+      pending.resolve({
+        ok: true,
+        result: { handle: stored.handle, byteLength: stored.bytes, summary },
+        _meta: { ...meta, handle: stored.handle, truncated: true },
+      });
+      return;
+    }
+
+    pending.resolve({ ok: true, result, _meta: meta });
+  }
+
+  private handleEvent(raw: Record<string, unknown>): void {
+    if (raw['event'] !== 'kill_switch' || !isRecord(raw['payload'])) {
+      return;
+    }
+    const payload = raw['payload'];
+    const active = payload['active'] === true;
+    const reason = payload['reason'];
+    const resolvedReason: KillSwitchReason =
+      reason === 'hotkey' || reason === 'panel' || reason === 'resume'
+        ? reason
+        : active
+          ? 'panel'
+          : 'resume';
+    this.setKillSwitch(active, resolvedReason);
+  }
+
+  private handleApprovalResponse(raw: Record<string, unknown>): void {
+    const id = raw['id'];
+    const decision = raw['decision'];
+    if (typeof id !== 'string' || typeof decision !== 'string') {
+      return;
+    }
+    if (
+      decision !== 'allow_once' &&
+      decision !== 'allow_agent' &&
+      decision !== 'always' &&
+      decision !== 'block' &&
+      decision !== 'deny'
+    ) {
+      return;
+    }
+    this.approvalWaiters.get(id)?.(decision);
+  }
+
+  private finishCall(record: CallRecord, payload: ToolResultPayload): void {
+    if (record.settled) {
+      return;
+    }
+    record.settled = true;
+    this.inFlight.delete(record.key);
+
+    if (payload.ok) {
+      this.rememberCreatedTab(record, payload.result);
+    }
+
+    const status = this.statusOf(payload);
+    this.audit.log({
+      sessionId: record.sessionId,
+      agent: record.agent,
+      tool: record.tool,
+      origin: originOfUrl(record.args['url']),
+      args: record.args,
+      status,
+      durationMs: Date.now() - record.startedAt,
+      error: payload.ok
+        ? undefined
+        : `${payload.error?.code ?? 'ERROR'}: ${payload.error?.message ?? 'unknown error'}`,
+    });
+
+    this.sendResult(record.peer, record.id, record.sessionId, payload);
+  }
+
+  /** Keep `tabs_create` tab ids on the session so a later `--session` reattach still owns them. */
+  private rememberCreatedTab(record: CallRecord, result: unknown): void {
+    if (record.tool !== 'tabs_create' || !isRecord(result)) {
+      return;
+    }
+    const tabId = result['tabId'];
+    if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) {
+      return;
+    }
+    this.sessions.addTab(record.sessionId, tabId);
+  }
+
+  private statusOf(payload: ToolResultPayload): AuditStatus {
+    if (payload.ok) {
+      return 'ok';
+    }
+    const code = payload.error?.code;
+    if (
+      code === TabPilotErrorCode.KILL_SWITCH_ACTIVE ||
+      code === TabPilotErrorCode.BLOCKED_URL
+    ) {
+      return 'blocked';
+    }
+    return 'error';
+  }
+
+  private sendResult(
+    peer: Peer,
+    id: string,
+    sessionId: string,
+    payload: ToolResultPayload,
+  ): void {
+    const message: Record<string, unknown> = {
+      v: PROTOCOL_VERSION,
+      id,
+      type: 'tool_result',
+      sessionId,
+      ok: payload.ok,
+      result: payload.result,
+      error: payload.error,
+    };
+    message['_meta'] = payload['_meta'];
+    this.send(peer, message);
+  }
+
+  private send(peer: Peer, message: Record<string, unknown>): void {
+    if (peer.closed || peer.socket.destroyed) {
+      return;
+    }
+    try {
+      peer.socket.write(encodeNdjson(message));
+    } catch {
+      // The socket is gone; its close handler cleans up.
+    }
+  }
+
+  private broadcast(message: Record<string, unknown>): void {
+    for (const peer of this.peers) {
+      this.send(peer, message);
+    }
+  }
+
+  private broadcastEvent(event: EventName, payload: unknown): void {
+    this.broadcast({
+      v: PROTOCOL_VERSION,
+      id: randomUUID(),
+      type: 'event',
+      event,
+      payload,
+    });
+  }
+
+  private dropPeer(peer: Peer): void {
+    if (peer.closed) {
+      return;
+    }
+    peer.closed = true;
+    this.peers.delete(peer);
+    try {
+      peer.socket.destroy();
+    } catch {
+      // Already destroyed.
+    }
+
+    if (peer.role === 'host' && peer.browserId !== undefined) {
+      if (this.hosts.get(peer.browserId) === peer) {
+        this.hosts.delete(peer.browserId);
+        this.sessions.unregisterBrowser(peer.browserId);
+      }
+    }
+
+    if (peer.role === 'client' && peer.sessionId !== undefined) {
+      if (this.clients.get(peer.sessionId) === peer) {
+        this.clients.delete(peer.sessionId);
+        // `endSession` emits the `session_update` event through its listener.
+        this.sessions.endSession(peer.sessionId);
+      }
+    }
+
+    for (const [wireId, pending] of this.pendingHostCalls) {
+      if (pending.host === peer) {
+        clearTimeout(pending.timer);
+        this.pendingHostCalls.delete(wireId);
+        pending.resolve({
+          ok: false,
+          error: createToolError(
+            TabPilotErrorCode.NO_BROWSER_CONNECTED,
+            'no browser connected — open Chrome with the TabPilot extension',
+          ),
+        });
+      }
+    }
+
+    for (const call of this.inFlight.values()) {
+      if (call.peer === peer) {
+        this.finishCall(call, {
+          ok: false,
+          error: createToolError(
+            TabPilotErrorCode.INTERNAL_ERROR,
+            'client disconnected — reconnect and retry',
+          ),
+        });
+      }
+    }
+  }
+
+  private invalidArgs(tool: string, detail: string): ToolResultPayload {
+    return {
+      ok: false,
+      error: createToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        `invalid arguments for ${tool} — check the tool schema and retry`,
+        undefined,
+        detail,
+      ),
+    };
+  }
+
+  private killSwitchPayload(): ToolResultPayload {
+    return {
+      ok: false,
+      error: createToolError(
+        TabPilotErrorCode.KILL_SWITCH_ACTIVE,
+        'kill switch is on — resume from the side panel',
+      ),
+    };
+  }
+
+  private nextWireId(requested: string): string {
+    if (!this.pendingHostCalls.has(requested)) {
+      return requested;
+    }
+    for (;;) {
+      const candidate = `${requested}:${randomBytes(3).toString('hex')}`;
+      if (!this.pendingHostCalls.has(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  private async clearStaleSocket(socketPath: string): Promise<void> {
+    if (!fs.existsSync(socketPath)) {
+      return;
+    }
+
+    const alive = await new Promise<boolean>((resolve) => {
+      const probe = net.connect(socketPath);
+      let settled = false;
+      const finish = (value: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        probe.destroy();
+        resolve(value);
+      };
+      probe.once('connect', () => {
+        finish(true);
+      });
+      probe.once('error', () => {
+        finish(false);
+      });
+      probe.setTimeout(500, () => {
+        finish(false);
+      });
+    });
+
+    if (alive) {
+      throw new Error(`another tabpilot daemon is already listening on ${socketPath}`);
+    }
+    fs.rmSync(socketPath, { force: true });
+  }
+}
+
+function summariseResult(tool: string, data: unknown, bytes: number): string {
+  if (isRecord(data)) {
+    const width = data['width'];
+    const height = data['height'];
+    const tree = data['tree'];
+    const text = data['text'];
+    if (typeof width === 'number' && typeof height === 'number') {
+      return `${tool} ${width}×${height} · ${bytes} bytes`;
+    }
+    if (typeof tree === 'string') {
+      return `${tool} tree · ${bytes} bytes`;
+    }
+    if (typeof text === 'string') {
+      return `${tool} text · ${bytes} bytes`;
+    }
+  }
+  return `${tool} result · ${bytes} bytes`;
+}
+
+/** Construct, start and return a daemon. */
+export async function startDaemon(options: DaemonOptions = {}): Promise<TabPilotDaemon> {
+  const daemon = new TabPilotDaemon(options);
+  await daemon.start();
+  return daemon;
+}

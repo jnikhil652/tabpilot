@@ -1,0 +1,277 @@
+/**
+ * `tabpilot` — one binary, three roles plus the CLI:
+ *
+ *   tabpilot host       relay for Chrome native messaging (one per browser profile)
+ *   tabpilot daemon     the long-lived broker: sessions, locks, approvals, audit
+ *   tabpilot mcp        stdio MCP server, one process per agent session
+ *   tabpilot <tool>     the same tools with JSON output
+ *   tabpilot install    binary, native hosts and the shared skill (MCP is --mcp)
+ *   tabpilot doctor     check the Skill + CLI install and ping the extension
+ *
+ * The daemon, host bridge, payload store, sessions, audit log, client, MCP
+ * server and installer live in this package and are exported so embedders can
+ * reuse one implementation.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { TOOL_DESCRIPTIONS, TOOL_NAMES } from '@tabpilot/protocol';
+
+import { runToolCli, resolveCliToolName, toolUsage } from './cli-tools.js';
+import { startDaemon } from './daemon.js';
+import { runNativeHost } from './host.js';
+import {
+  type InstallerOptions,
+  runDoctor,
+  runInstall,
+  runUninstall,
+} from './installer.js';
+import { runMcpServer } from './mcp.js';
+
+export * from './paths.js';
+export * from './audit.js';
+export * from './payload-store.js';
+export * from './sessions.js';
+export * from './daemon.js';
+export * from './host.js';
+export * from './client.js';
+export * from './mcp.js';
+export * from './cli-tools.js';
+export * from './installer.js';
+
+export const VERSION = '0.1.0';
+
+const HELP = `tabpilot ${VERSION} — browser control for every coding agent
+
+Primary connection: the shared skill (~/.agents/skills/tabpilot/SKILL.md) plus
+this CLI. Agents run \`tabpilot <tool>\` directly. No MCP config is required.
+
+Usage:
+  tabpilot <tool> [args]        drive the browser (primary)
+  tabpilot install [options]    install the binary, native hosts and the skill
+  tabpilot doctor               check Skill + CLI and ping the browser
+  tabpilot uninstall [options]  remove the integration (keeps the binary)
+  tabpilot fetch <handle>       fetch a large result stored by the daemon
+  tabpilot daemon               run the local broker in the foreground
+  tabpilot host                 Chrome native-messaging relay (Chrome spawns this)
+  tabpilot mcp                  optional stdio MCP server (install --mcp)
+
+Tools (CLI subcommands; same names if MCP is enabled):
+${TOOL_NAMES.map((name) => `  tabpilot ${name}`).join('\n')}
+
+Tool options:
+  --session <name>   reuse a named session (its own tab group)
+  --agent <name>     agent name shown to the daemon
+  --browser <id>     pin the session to a connected browser profile
+  --json <object>    extra tool arguments as a JSON object
+  --help             show this help, or help for one tool
+
+Install options:
+  --mcp              also register tabpilot in each agent's MCP config
+  --dry-run          print the diff and write nothing
+  --yes, -y          skip the confirmation prompt
+  --extension-id <id>  Chrome extension id for allowed_origins
+  --home <dir>       home directory to install into
+
+Other:
+  -h, --help         show this help
+  -v, --version      print the version
+`;
+
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+function wantsHelp(argv: readonly string[]): boolean {
+  return argv.includes('--help') || argv.includes('-h');
+}
+
+function parseInstallFlags(argv: readonly string[]): InstallerOptions {
+  const options: InstallerOptions = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === undefined) {
+      continue;
+    }
+    const equalsIndex = argument.indexOf('=');
+    const name = equalsIndex === -1 ? argument : argument.slice(0, equalsIndex);
+    const inline = equalsIndex === -1 ? undefined : argument.slice(equalsIndex + 1);
+    const value = (): string | undefined => {
+      if (inline !== undefined) {
+        return inline;
+      }
+      const next = argv[index + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        index += 1;
+        return next;
+      }
+      return undefined;
+    };
+
+    switch (name) {
+      case '--dry-run':
+        options.dryRun = true;
+        break;
+      case '--mcp':
+        options.mcp = true;
+        break;
+      case '--yes':
+      case '-y':
+        options.yes = true;
+        break;
+      case '--extension-id': {
+        const id = value();
+        if (id !== undefined) {
+          options.extensionId = id;
+        }
+        break;
+      }
+      case '--home': {
+        const home = value();
+        if (home !== undefined) {
+          options.homeDir = home;
+        }
+        break;
+      }
+      case '--bin': {
+        const bin = value();
+        if (bin !== undefined) {
+          options.binPath = bin;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return options;
+}
+
+async function runDaemonCommand(): Promise<void> {
+  const daemon = await startDaemon();
+  process.stderr.write(`tabpilot daemon listening on ${daemon.socketPath}\n`);
+
+  const shutdown = (signal: NodeJS.Signals): void => {
+    process.stderr.write(`tabpilot daemon: ${signal} received, shutting down\n`);
+    void daemon
+      .stop()
+      .catch(() => undefined)
+      .finally(() => {
+        process.exit(0);
+      });
+  };
+  process.once('SIGINT', () => {
+    shutdown('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    shutdown('SIGTERM');
+  });
+}
+
+/** The subcommand router. Returns the process exit code. */
+export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const command = argv[0];
+
+  if (command === undefined) {
+    process.stdout.write(HELP);
+    return 0;
+  }
+  if (command === '--version' || command === '-v' || command === 'version') {
+    process.stdout.write(`${VERSION}\n`);
+    return 0;
+  }
+  if (command === '--help' || command === '-h' || command === 'help') {
+    process.stdout.write(HELP);
+    return 0;
+  }
+
+  const rest = argv.slice(1);
+
+  switch (command) {
+    case 'host': {
+      await runNativeHost();
+      return 0;
+    }
+    case 'daemon': {
+      await runDaemonCommand();
+      return 0;
+    }
+    case 'mcp': {
+      await runMcpServer();
+      return 0;
+    }
+    case 'install': {
+      if (wantsHelp(rest)) {
+        process.stdout.write(
+          'Usage: tabpilot install [--mcp] [--dry-run] [--yes] [--extension-id <id>] [--home <dir>]\n' +
+            'Default is Skill + CLI (binary, native hosts, ~/.agents/skills/tabpilot/SKILL.md).\n' +
+            'Pass --mcp to also merge MCP server entries into detected agent configs.\n',
+        );
+        return 0;
+      }
+      const report = await runInstall(parseInstallFlags(rest));
+      return report.errors.length > 0 ? 1 : 0;
+    }
+    case 'uninstall': {
+      if (wantsHelp(rest)) {
+        process.stdout.write('Usage: tabpilot uninstall [--dry-run] [--yes]\n');
+        return 0;
+      }
+      const report = await runUninstall(parseInstallFlags(rest));
+      return report.errors.length > 0 ? 1 : 0;
+    }
+    case 'doctor': {
+      if (wantsHelp(rest)) {
+        process.stdout.write('Usage: tabpilot doctor [--home <dir>] [--yes]\n');
+        return 0;
+      }
+      const report = await runDoctor(parseInstallFlags(rest));
+      return report.exitCode;
+    }
+    case 'fetch': {
+      return runToolCli('fetch_handle', rest);
+    }
+    default:
+      break;
+  }
+
+  const tool = resolveCliToolName(command);
+  if (tool !== undefined) {
+    if (wantsHelp(rest)) {
+      process.stdout.write(`${toolUsage(tool)}\n\n${TOOL_DESCRIPTIONS[tool]}\n`);
+      return 0;
+    }
+    return runToolCli(command, rest);
+  }
+
+  process.stderr.write(`tabpilot: unknown command "${command}"\n\n${HELP}`);
+  return 1;
+}
+
+if (isDirectRun()) {
+  void main().then(
+    (code) => {
+      process.exitCode = code;
+      return undefined;
+    },
+    (cause: unknown) => {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      process.stderr.write(`tabpilot: ${message}\n`);
+      process.exitCode = 1;
+      return undefined;
+    },
+  );
+}
+
+/** Absolute path of this entry, for diagnostics. */
+export const ENTRY_PATH = path.resolve(fileURLToPath(import.meta.url));

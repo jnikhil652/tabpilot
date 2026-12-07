@@ -1,0 +1,152 @@
+import { z } from 'zod';
+
+import { TabPilotErrorSchema } from './errors.js';
+import { TOOL_INPUT_SCHEMAS, ToolNameSchema } from './tools.js';
+
+export const PROTOCOL_VERSION = 1;
+
+export const HelloMessageSchema = z.object({
+  type: z.literal('hello'),
+  role: z.enum(['host', 'client']),
+  protocolVersion: z.literal(PROTOCOL_VERSION),
+  browser: z.string().optional(),
+  profile: z.string().optional(),
+  extVersion: z.string().optional(),
+  browserId: z.string().optional(),
+  agentName: z.string().optional(),
+  sessionName: z.string().optional(),
+  pid: z.number().int().nonnegative().optional(),
+});
+
+export const HelloAckMessageSchema = z.object({
+  type: z.literal('hello_ack'),
+  protocolVersion: z.literal(PROTOCOL_VERSION),
+  sessionId: z.string().optional(),
+  browserId: z.string().optional(),
+  tabGroupLabel: z.string().optional(),
+  tabGroupColor: z.string().optional(),
+  killSwitchActive: z.boolean().optional(),
+});
+
+/**
+ * The envelope without the arg cross-check. `z.discriminatedUnion` only accepts
+ * plain object schemas, so the union carries this shape and applies
+ * `validateToolCallArgs` through a `superRefine` below.
+ */
+const ToolCallMessageBaseSchema = z.object({
+  type: z.literal('tool_call'),
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  agentName: z.string().optional(),
+  browserId: z.string().optional(),
+  tool: ToolNameSchema,
+  args: z.record(z.string(), z.unknown()),
+  timeoutMs: z.number().int().positive().optional(),
+});
+
+function validateToolCallArgs(
+  message: { tool: z.infer<typeof ToolNameSchema>; args: Record<string, unknown> },
+  ctx: z.RefinementCtx,
+): void {
+  const schema = TOOL_INPUT_SCHEMAS[message.tool];
+  const parsed = schema.safeParse(message.args);
+  if (!parsed.success) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['args'],
+      message: `args do not match the ${message.tool} input schema`,
+    });
+  }
+}
+
+export const ToolCallMessageSchema = ToolCallMessageBaseSchema.superRefine(
+  validateToolCallArgs,
+);
+
+export const ToolResultMetaSchema = z.object({
+  untrusted: z.boolean().optional(),
+  handle: z.string().optional(),
+  truncated: z.boolean().optional(),
+  durationMs: z.number().nonnegative().optional(),
+});
+
+export const ToolResultMessageSchema = z.object({
+  type: z.literal('tool_result'),
+  id: z.string().min(1),
+  ok: z.boolean(),
+  result: z.unknown().optional(),
+  error: TabPilotErrorSchema.optional(),
+  _meta: ToolResultMetaSchema.optional(),
+});
+
+export const ApprovalRequestMessageSchema = z.object({
+  type: z.literal('approval_request'),
+  id: z.string().min(1),
+  kind: z.enum(['site', 'adopt', 'high_risk']),
+  sessionId: z.string().min(1),
+  agentName: z.string().min(1),
+  origin: z.string().min(1),
+  tabId: z.number().int().nonnegative().optional(),
+  description: z.string().min(1),
+  actionText: z.string().optional(),
+});
+
+export const ApprovalResponseMessageSchema = z.object({
+  type: z.literal('approval_response'),
+  id: z.string().min(1),
+  decision: z.enum(['allow_once', 'allow_agent', 'always', 'block', 'deny']),
+});
+
+export const EventMessageSchema = z.object({
+  type: z.literal('event'),
+  event: z.enum([
+    'kill_switch',
+    'session_update',
+    'audit',
+    'browser_list',
+    'approval_pending',
+  ]),
+  payload: z.unknown(),
+});
+
+export const PingMessageSchema = z.object({
+  type: z.literal('ping'),
+  id: z.string().min(1),
+  ts: z.number(),
+});
+
+export const PongMessageSchema = z.object({
+  type: z.literal('pong'),
+  id: z.string().min(1),
+  ts: z.number(),
+});
+
+export const WireMessageSchema = z
+  .discriminatedUnion('type', [
+    HelloMessageSchema,
+    HelloAckMessageSchema,
+    ToolCallMessageBaseSchema,
+    ToolResultMessageSchema,
+    ApprovalRequestMessageSchema,
+    ApprovalResponseMessageSchema,
+    EventMessageSchema,
+    PingMessageSchema,
+    PongMessageSchema,
+  ])
+  .superRefine((message, ctx) => {
+    if (message.type === 'tool_call') {
+      validateToolCallArgs(message, ctx);
+    }
+  });
+
+export type HelloMessage = z.infer<typeof HelloMessageSchema>;
+export type HelloAckMessage = z.infer<typeof HelloAckMessageSchema>;
+export type ToolCallMessage = z.infer<typeof ToolCallMessageBaseSchema>;
+export type ToolResultMessage = z.infer<typeof ToolResultMessageSchema>;
+export type ToolResultMeta = z.infer<typeof ToolResultMetaSchema>;
+export type ApprovalRequestMessage = z.infer<typeof ApprovalRequestMessageSchema>;
+export type ApprovalResponseMessage = z.infer<typeof ApprovalResponseMessageSchema>;
+export type EventMessage = z.infer<typeof EventMessageSchema>;
+export type PingMessage = z.infer<typeof PingMessageSchema>;
+export type PongMessage = z.infer<typeof PongMessageSchema>;
+export type WireMessage = z.infer<typeof WireMessageSchema>;

@@ -1,0 +1,62 @@
+# Manual only. Dispatch from the Actions tab or: gh workflow run ci.yml --ref <branch>
+# Does not run on push, pull request, or a schedule.
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Zip extension
+        working-directory: packages/extension
+        run: zip -r "../../tabpilot-extension-node-${{ matrix.node }}.zip" dist
+
+      - name: Upload extension zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabpilot-extension-node-${{ matrix.node }}
+          path: tabpilot-extension-node-${{ matrix.node }}.zip
+          if-no-files-found: error

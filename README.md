@@ -1,0 +1,161 @@
+<img src="packages/extension/public/icons/icon.svg" width="48" height="48" alt="TabPilot" />
+
+# TabPilot
+
+One install, and every coding agent on the machine can drive your real, signed-in Chromium browser.
+
+TabPilot is a local browser-control extension plus a small daemon. Agents do the thinking. TabPilot has no model and no API keys of its own. It is the hands and eyes of the browser. The primary connection (owner decision 2026-12-07) is the shared skill at `~/.agents/skills/tabpilot/SKILL.md` plus the **`tabpilot` CLI**. **MCP** (`tabpilot mcp`, enabled with `tabpilot install --mcp`) is optional.
+
+Supported clients include Claude Code, Codex, Cursor, OpenCode, Antigravity, and Gemini CLI, plus Windsurf, Cline, Aider, and any shell script that can run a command. Any of them can drive the browser with `tabpilot <tool>` and the skill alone. No MCP config edit is required.
+
+- **One install.** Install once. Every agent on the machine can drive the browser through the skill and CLI.
+- **Several agents at once.** Each session gets its own colour-coded tab group and only sees tabs in that group.
+- **100% local.** No cloud relay, no telemetry, no account, no API keys. Nothing listens on the network.
+
+Chromium browsers only (Chrome, Brave, Edge, Arc, Dia, Comet, Chromium, and the other channels the installer detects). TabPilot does not launch a separate browser profile and does not need `--remote-debugging-port`.
+
+## Architecture
+
+```
+ Claude Code ─┐                                    ┌──────────── Chrome (user profile) ────────────┐
+ Codex ───────┤  skill + CLI    ┌─────────────┐    │  service worker ── chrome.debugger (CDP)       │
+ Cursor ──────┼─ tabpilot <tool>│  tabpilotd  │◀──▶│        │            chrome.tabs / tabGroups    │
+ OpenCode ────┤                 │  (broker)   │    │        ├── content scripts (a11y tree, refs,   │
+ agy/Gemini ──┤  optional MCP   │ sessions,   │    │        │    overlay, console hook)             │
+              └─ (tabpilot mcp) │ locks, audit│    │        ├── offscreen doc (GIF, image encode)   │
+                                └──────┬──────┘    │        └── side panel (activity, approvals)    │
+                       unix socket     │           └───────────────▲────────────────────────────────┘
+                 ~/.tabpilot/run.sock  └──── tabpilot host ◀───────┘  Chrome native messaging (stdio,
+                                         (spawned by Chrome)           allowed_origins = our ext id)
+```
+
+| Process | Role |
+|---|---|
+| Extension | MV3. Performs every browser action. Trusts only the native-messaging port. |
+| `tabpilot host` | Started by the browser. Relays native-messaging frames to the daemon socket. |
+| `tabpilotd` | Broker. Sessions, routing, locks, the audit log, and large-payload handles. |
+| `tabpilot` CLI | Primary interface. The same tools as shell subcommands with JSON output. Agents reach it through `~/.agents/skills/tabpilot/SKILL.md`. |
+| `tabpilot mcp` | Optional stdio MCP server. One process per agent session, with its own tab group. Registered only by `tabpilot install --mcp`. |
+
+The daemon socket is `~/.tabpilot/run.sock` with mode `0600`. The native host manifest sets `allowed_origins` to this extension's id, so other local pages cannot impersonate it. There is no TCP or HTTP listener.
+
+Host, daemon, MCP, and CLI are one TypeScript program. `bun build --compile` produces a single `tabpilot` binary. The subcommand picks the role.
+
+Wire format: [`docs/PROTOCOL.md`](docs/PROTOCOL.md). Design: [`docs/PLAN.md`](docs/PLAN.md).
+
+## Quickstart
+
+Requirements: Node.js 22 or newer, pnpm 12 (see `packageManager` in `package.json`), and a Chromium browser.
+
+```bash
+pnpm install && pnpm build
+```
+
+Load the unpacked extension:
+
+1. Open the browser's extensions page and turn on developer mode.
+2. Choose **Load unpacked** and select `packages/extension/dist`.
+3. Note the extension id. If it is not the id baked into the build, set `TABPILOT_EXTENSION_ID` before install so the native-host manifest's `allowed_origins` matches.
+
+Install the CLI, native host, and shared skill (no MCP config edits), then check the path end to end:
+
+```bash
+node packages/cli/dist/index.js install
+tabpilot doctor
+```
+
+`tabpilot install` writes a Node launcher to `~/.tabpilot/bin/tabpilot` (pointing at the built CLI), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that binary exists). After that, `tabpilot` is on `PATH` (open a new shell if `~/.local/bin` was not already there). Agents with the skill call `tabpilot <tool>` directly.
+
+MCP registration is opt-in:
+
+```bash
+tabpilot install --mcp
+```
+
+That merges a `tabpilot` MCP server (`tabpilot mcp`) into detected agent configs. Skip it unless you want MCP.
+
+Optional single-file binary for the current machine:
+
+```bash
+pnpm build:bun
+```
+
+That writes `packages/cli/dist/tabpilot`. Day-to-day development can skip it and use the Node launcher from `tabpilot install`.
+
+From an agent, follow the skill and run the CLI:
+
+```bash
+tabpilot tabs_context
+tabpilot navigate https://example.com
+```
+
+`tabpilot mcp` is only for sessions that were registered with `tabpilot install --mcp`.
+
+## Tools
+
+CLI subcommands are the primary tool names. MCP uses the same names when it is enabled. Call `tabs_context` first. Page-authored text comes back inside `<untrusted-page-content>` with `_meta.untrusted: true`. Screenshots and other bulky results return a handle; `fetch_handle` (or `tabpilot fetch <handle>`) reads the bytes from the daemon. Handles are session-scoped and expire after 10 minutes.
+
+| Tool | What it does |
+|---|---|
+| `tabs_context` | This session's tabs: id, url, title, active. |
+| `tabs_create` | Open a tab inside the session's colour-coded group. |
+| `tabs_close` | Close a tab that belongs to the session. |
+| `tabs_adopt` | Move a tab you already have open into the session group. Needs an approval. |
+| `navigate` | URL, back, forward, or reload. Waits for load, then network idle when asked. |
+| `screenshot` | JPEG (quality 70, width ≤ 1280) plus the scale factor that maps pixels back to CSS. Optional region. |
+| `click` | By `ref` (preferred) or `x,y`. Scrolls the ref into view and clicks its centre. |
+| `hover` | Pointer move by ref or coordinates. |
+| `drag` | Drag between refs or points. |
+| `type` | Insert text. Optional submit. |
+| `key` | Key chord such as `cmd+a`. |
+| `scroll` | By ref or coordinates, direction and amount. |
+| `read_page` | Compact accessibility tree with `ref_N` ids. |
+| `find` | Fuzzy match on role, name, text, placeholder, or label. No model inside. Returns refs. |
+| `get_page_text` | Main text, truncated, with a `next` cursor. |
+| `form_input` | Set, check, or select by ref. Fires `input` and `change`. |
+| `eval_js` | `Runtime.evaluate` in the page. Off by default on sensitive sites. |
+| `console` | Per-tab console ring buffer. Optional regex `pattern`. |
+| `network` | Recent requests (url, method, status, type, timing). Bodies only when asked, size-capped. |
+| `wait_for` | Text, selector, ref, URL match, or network idle, with a timeout. |
+| `file_upload` | Set local paths on a file input. The daemon rejects paths outside allowed directories. |
+| `upload_image` | Paste or drop an image from a path or a stored handle. |
+| `resize_window` | Resize the browser window. |
+| `gif_record` | Start, stop, or export. Frames on each action plus before/after. Export writes `~/Downloads/tabpilot/`. |
+| `batch` | Run a list of the calls above in one round-trip. Stops at the first error. |
+| `list_browsers` | Connected browser profiles. |
+| `select_browser` | Pin this session to one profile. Default is the last-focused browser. |
+| `dialog` | Read, accept, or dismiss a JavaScript dialog so `alert()` cannot wedge the session. |
+| `fetch_handle` | Daemon-local. Fetch a large result stored under a handle. Not sent to the extension. |
+
+`ref` values (`ref_1`, `ref_2`, …) are only meaningful in the tab that minted them.
+
+## Safety
+
+You stay in control of a `debugger` + `nativeMessaging` + `<all_urls>` extension:
+
+- **Per-site approval.** The first action on a new origin waits (up to 120 seconds) for Allow once, Allow for this agent, Always, or Block.
+- **Blocklist.** Banking, payment, password-manager, and government-ID domains, plus your own patterns. Enterprise policy uses `managed_schema.json` (`blockedUrlPatterns`, `allowedAgents`), the same shape as a managed Chromium policy.
+- **High-risk confirmation.** Clicks whose accessible name matches pay, buy, place order, send, delete, transfer, publish, or submit payment need a user OK on sites that are not allowlisted.
+- **Passwords and cookies.** TabPilot does not read `input[type=password]` values, autofill cards, read `chrome://` or other extension pages, or read cookies through the API.
+- **Visible overlay.** A coloured border, the agent name, and an animated cursor sit on every tab being driven.
+- **Kill switch.** `Cmd+Shift+.` (or the side-panel button) detaches every debugger, rejects queued calls, and pauses sessions until you resume.
+- **Audit log.** JSONL at `~/.tabpilot/audit/YYYY-MM-DD.jsonl` (session, agent, tool, origin, args with typed secrets removed, result status). The side panel shows the same feed.
+- **Debugger infobar.** While the Chrome DevTools Protocol is attached, the browser shows its own bar: "TabPilot started debugging this browser". That bar cannot be suppressed. TabPilot detaches after 30 seconds idle so the bar stays short. Onboarding says so.
+
+Details and how to report a vulnerability: [`SECURITY.md`](SECURITY.md).
+
+## Testing
+
+```bash
+pnpm test          # Vitest: package unit tests and e2e/
+pnpm typecheck
+pnpm lint          # oxlint on packages/ and e2e/
+```
+
+`e2e/` is a local fixture site (forms, iframes, shadow DOM, dialogs, file input) plus scenario tests that drive the real CLI, host, and daemon path. `pnpm test` includes `e2e/**/*.test.ts`. A full browser matrix (load the unpacked extension and run the same task from each agent) is described in [`docs/PLAN.md`](docs/PLAN.md) §10.
+
+GitHub Actions workflows in `.github/workflows/` are **manual only** (`workflow_dispatch`). They do not run on push or pull request. Dispatch `ci.yml` when you want a hosted check. If GitHub-hosted runners are blocked, dispatch `ci-blacksmith.yml` instead.
+
+## License
+
+[MIT](LICENSE) © 2026 TabPilot contributors.

@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "blockedUrlPatterns": {
+      "title": "Blocked URL patterns",
+      "description": "URL patterns TabPilot agents may never open or drive. Glob syntax; a pattern without a scheme matches the hostname, and *.example.com also covers example.com.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowedAgents": {
+      "title": "Allowed agents",
+      "description": "When set and non-empty, only these agent names may drive the browser (\"*\" allows every agent). Case-insensitive.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@tabpilot/extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MV3 Chrome extension for TabPilot: CDP/TabPilot tool handlers, a11y tree + refs, overlay and side panel.",
+  "main": "./dist/index.js",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "test": "vitest run test",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@tabpilot/protocol": "workspace:*",
+    "preact": "^10.0.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.0.0",
+    "vite": "^6.0.0"
+  }
+}
