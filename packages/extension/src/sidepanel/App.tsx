@@ -48,6 +48,7 @@ interface PendingApproval {
 
 interface PanelState {
   killSwitchActive: boolean;
+  yoloMode: boolean;
   native: NativeStatus;
   identity: BrowserIdentityState;
   sessions: SessionSummary[];
@@ -81,6 +82,7 @@ interface ActivityEvent {
 
 const EMPTY_STATE: PanelState = {
   killSwitchActive: false,
+  yoloMode: false,
   native: { connected: false, reconnectAttempt: 0, queued: 0 },
   identity: { loaded: false },
   sessions: [],
@@ -270,6 +272,7 @@ function parseState(value: unknown): PanelState {
   const lastError = asString(native['lastError']);
   return {
     killSwitchActive: asBoolean(value['killSwitchActive']) ?? false,
+    yoloMode: asBoolean(value['yoloMode']) ?? false,
     native: {
       connected: asBoolean(native['connected']) ?? false,
       reconnectAttempt: asNumber(native['reconnectAttempt']) ?? 0,
@@ -350,6 +353,7 @@ export function App() {
   const [agentInput, setAgentInput] = useState('');
   const [evalOrigin, setEvalOrigin] = useState('');
   const [error, setError] = useState('');
+  const [idleSaved, setIdleSaved] = useState(false);
   const [aliasInput, setAliasInput] = useState('');
   const [aliasFeedback, setAliasFeedback] = useState<
     { kind: 'ok' | 'error'; message: string } | undefined
@@ -402,6 +406,10 @@ export function App() {
       if (type === 'tabpilot_state' && isRecord(message['payload'])) {
         const payload = message['payload'];
         const active = asBoolean(payload['killSwitchActive']);
+        const yoloMode = asBoolean(payload['yoloMode']);
+        if (yoloMode !== undefined) {
+          setState((current) => ({ ...current, yoloMode }));
+        }
         if (active !== undefined) {
           setState((current) => ({ ...current, killSwitchActive: active }));
           pushActivity({
@@ -535,6 +543,14 @@ export function App() {
         ...current,
         killSwitchActive: asBoolean(response['killSwitchActive']) ?? active,
       }));
+    }
+  };
+
+  const toggleYolo = async (): Promise<void> => {
+    const enabled = !state.yoloMode;
+    const response = await send({ type: 'set_yolo_mode', enabled });
+    if (!fail(response, 'Could not change YOLO mode')) {
+      setState((current) => ({ ...current, yoloMode: enabled }));
     }
   };
 
@@ -674,6 +690,7 @@ export function App() {
       return;
     }
     await local.set({ [IDLE_KEY]: Math.round(seconds * 1000) });
+    setIdleSaved(true);
     setError('');
   };
 
@@ -721,52 +738,30 @@ export function App() {
   return (
     <div class="app">
       <header class="header">
-        <div class="header-row">
-          <div class="brand">
-            <img src={iconUrl()} alt="" width="28" height="28" />
-            <h1>TabPilot</h1>
-          </div>
-          <span class={connected ? 'pill pill-ok' : 'pill pill-off'} title={pillTitle} role="status">
-            <span class="pill-dot" aria-hidden="true" />
-            {connected ? 'Connected' : 'Disconnected'}
-          </span>
+        <div class="brand">
+          <img class="logo" src={iconUrl()} alt="" width="22" height="22" />
+          <h1>TabPilot</h1>
+          <span class="connection" title={pillTitle} role="status"><span class={connected ? 'status-dot ok' : 'status-dot'} />{connected ? 'Connected' : 'Offline'}</span>
         </div>
-        <button
-          type="button"
-          class={state.killSwitchActive ? 'kill kill-resume' : 'kill'}
-          onClick={() => {
-            void toggleKill();
-          }}
-          aria-pressed={state.killSwitchActive}
-        >
-          <strong>{state.killSwitchActive ? 'Resume Agents' : 'Stop All Agents'}</strong>
-          <kbd>{shortcutLabel()}</kbd>
-        </button>
+        <div class="header-actions">
+          <button type="button" class={state.yoloMode ? 'yolo yolo-on' : 'yolo'} aria-pressed={state.yoloMode} onClick={() => { void toggleYolo(); }}><span class="yolo-dot" />{state.yoloMode ? 'YOLO ON' : 'YOLO'}</button>
+          <button type="button" class={state.killSwitchActive ? 'kill kill-active' : 'kill'} onClick={() => { void toggleKill(); }} aria-pressed={state.killSwitchActive}>{state.killSwitchActive ? 'Resume' : 'Stop'} <kbd>{shortcutLabel()}</kbd></button>
+        </div>
       </header>
 
       {error !== '' ? <p class="error-line" role="alert">{error}</p> : null}
-
       {state.pendingApprovals.length > 0 ? (
         <section class="banner" aria-live="assertive">
-          <h2>Pending approvals</h2>
+          <h2><span class="status-dot pending" /> Pending approvals <span class="count">{state.pendingApprovals.length}</span></h2>
           {state.pendingApprovals.map((approval) => (
             <article class="approval" key={approval.id}>
-              <p>
-                <strong>{kindLabel(approval.kind)}</strong>
-                {' · '}
-                {approval.description}
-              </p>
-              <p class="meta">
-                {approval.agentName}
-                {approval.origin === '' ? '' : ` · ${approval.origin}`}
-                {approval.tool === undefined ? '' : ` · ${approval.tool}`}
-                {approval.actionText === undefined || approval.actionText === ''
-                  ? ''
-                  : ` · ${approval.actionText}`}
-              </p>
+              <div class="approval-heading"><span class="kind">{kindLabel(approval.kind)}</span><strong>{approval.agentName}</strong></div>
+              {approval.origin !== '' ? <p class="mono origin" title={approval.origin}>{approval.origin}</p> : null}
+              <p>{approval.description}</p>
+              {approval.tool !== undefined || approval.actionText ? <p class="meta">{[approval.tool, approval.actionText].filter(Boolean).join(' · ')}</p> : null}
               <div class="actions">
-                <button type="button" onClick={() => { void resolve(approval.id, 'allow_once'); }}>Allow once</button>
-                <button type="button" onClick={() => { void resolve(approval.id, 'allow_agent'); }}>Allow for this agent</button>
+                <button type="button" class="primary" onClick={() => { void resolve(approval.id, 'allow_once'); }}>Allow once</button>
+                <button type="button" onClick={() => { void resolve(approval.id, 'allow_agent'); }}>Allow agent</button>
                 <button type="button" onClick={() => { void resolve(approval.id, 'always'); }}>Always</button>
                 <button type="button" class="danger" onClick={() => { void resolve(approval.id, 'block'); }}>Block</button>
                 <button type="button" onClick={() => { void resolve(approval.id, 'deny'); }}>Deny</button>
@@ -776,226 +771,83 @@ export function App() {
         </section>
       ) : null}
 
-      <div class="tabs" role="tablist" aria-label="Side panel">
+      <nav class="tabs" role="tablist" aria-label="Side panel">
         {(['sessions', 'activity', 'settings'] as const).map((id) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            id={`tab-${id}`}
-            aria-selected={tab === id}
-            aria-controls={`panel-${id}`}
-            onClick={() => { setTab(id); }}
-          >
+          <button key={id} type="button" role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls={`panel-${id}`} onClick={() => { setTab(id); }}>
             {id === 'sessions' ? 'Sessions' : id === 'activity' ? 'Activity' : 'Settings'}
+            {id !== 'settings' ? <span class="count">{id === 'sessions' ? state.sessions.length : activity.length}</span> : null}
           </button>
         ))}
-      </div>
+      </nav>
 
       {tab === 'sessions' ? (
         <section class="panel" role="tabpanel" id="panel-sessions" aria-labelledby="tab-sessions">
           {state.sessions.length === 0 ? (
-            <p class="empty">No active sessions. Agents show up here when they connect.</p>
-          ) : (
-            state.sessions.map((session) => (
-              <article class="card" key={session.sessionId}>
-                <div class="card-top">
-                  <span class="dot" data-color={session.color} aria-hidden="true" />
-                  <h3>{session.label}</h3>
-                </div>
-                <p class="meta">
-                  {session.tabCount} {session.tabCount === 1 ? 'tab' : 'tabs'}
-                  {session.collapsed ? ' · collapsed' : ''}
-                </p>
-                <div class="card-actions">
-                  <button
-                    type="button"
-                    class="pin"
-                    aria-pressed={session.pinned}
-                    onClick={() => { void pin(session.sessionId, !session.pinned); }}
-                  >
-                    Keep tabs
-                  </button>
-                  <button type="button" class="ghost" onClick={() => { void collapse(session.sessionId); }}>
-                    Collapse
-                  </button>
-                </div>
-              </article>
-            ))
-          )}
+            <div class="empty-state"><div class="empty-icon" aria-hidden="true">⌘</div><strong>No active sessions</strong><p>Start one with <code>tabpilot tabs_create</code></p></div>
+          ) : state.sessions.map((session) => (
+            <article class="card session" key={session.sessionId}>
+              <div class="session-heading"><span class="dot" data-color={session.color} aria-hidden="true" /><div class="session-title"><h3>{session.label}</h3><span class="mono session-id" title={session.sessionId}>{session.sessionId}</span></div><span class="count tab-count">{session.tabCount} {session.tabCount === 1 ? 'tab' : 'tabs'}</span></div>
+              <div class="card-actions"><button type="button" class="pin" aria-pressed={session.pinned} onClick={() => { void pin(session.sessionId, !session.pinned); }}>{session.pinned ? 'Pinned' : 'Keep tabs'}</button><span class="session-detail">{session.collapsed ? 'Collapsed' : ''}</span><button type="button" class="ghost" onClick={() => { void collapse(session.sessionId); }}>End</button></div>
+            </article>
+          ))}
         </section>
       ) : null}
 
       {tab === 'activity' ? (
-        <section class="panel" role="tabpanel" id="panel-activity" aria-labelledby="tab-activity" aria-live="polite">
-          {activity.length === 0 ? (
-            <p class="empty">No activity yet. Approvals and agent actions show up here with their tool, origin and timing.</p>
-          ) : (
-            activity.map((event) => (
-              <article class="feed-item" key={event.id}>
-                <time dateTime={new Date(event.ts).toISOString()}>{formatTime(event.ts)}</time>
-                <div class="feed-main">
-                  <div>
-                    <span class="badge">{event.agent}</span>
-                    <span class="tool">{event.tool}</span>
-                    <span class={`status status-${event.status}`}>{event.status}</span>
-                  </div>
-                  <div class="origin">
-                    {event.origin === '' ? '—' : event.origin}
-                    {' · '}
-                    {formatDuration(event.durationMs)}
-                  </div>
-                </div>
-              </article>
-            ))
-          )}
+        <section class="panel activity-panel" role="tabpanel" id="panel-activity" aria-labelledby="tab-activity" aria-live="polite">
+          {activity.length === 0 ? <div class="empty-state"><div class="empty-icon" aria-hidden="true">≡</div><strong>No activity yet</strong><p>Approvals and agent actions will appear here.</p></div> : activity.map((event) => (
+            <article class="feed-item" key={event.id}>
+              <time dateTime={new Date(event.ts).toISOString()}>{formatTime(event.ts)}</time><span class={`status-dot ${event.status}`} title={event.status} aria-label={event.status} />
+              <div class="feed-main"><div class="feed-line"><span class="badge">{event.agent}</span><span class="tool" title={event.tool}>{event.tool}</span></div><div class="origin" title={event.origin}>{event.origin || '—'}</div></div><span class="duration">{formatDuration(event.durationMs)}</span>
+            </article>
+          ))}
         </section>
       ) : null}
 
       {tab === 'settings' ? (
-        <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
-          <p class="section-label">Browser alias</p>
-          <form class="form" onSubmit={(event) => { void saveAlias(event); }}>
-            <label>
-              Alias for this browser profile
+        <section class="panel settings-panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+          <div class="card"><div class="setting-heading"><div><h3>YOLO Mode</h3><p class="meta">Auto-approves non-blocked sites &amp; actions. Blocklist, password redaction, and kill switch stay active.</p></div><button type="button" class="switch" role="switch" aria-label="YOLO Mode" aria-checked={state.yoloMode} onClick={() => { void toggleYolo(); }}><span /></button></div></div>
+          <div class="card">
+            <h3>Browser alias</h3>
+            <p class="meta" id="browser-alias-help">Local to this browser profile. Agents select it with <code>--browser</code>.</p>
+            <form class="inline-form" onSubmit={(event) => { void saveAlias(event); }}>
               <input
+                aria-label="Alias for this browser profile"
+                aria-describedby="browser-alias-help"
                 value={aliasInput}
-                placeholder="jnikhil652"
+                placeholder="work"
                 autoComplete="off"
                 maxLength={64}
-                aria-describedby="browser-alias-help"
                 onInput={(event) => {
                   aliasEdited.current = true;
                   setAliasInput(event.currentTarget.value);
                   setAliasFeedback(undefined);
                 }}
               />
-            </label>
-            <button type="submit" class="primary">Save alias</button>
-            <p class="meta" id="browser-alias-help">
-              Local to this browser profile. Agents select it with <code>--browser</code>.
-            </p>
-            <p class="meta">
-              {state.identity.browserAlias === undefined
-                ? 'No alias set.'
-                : `Current alias: ${state.identity.browserAlias}`}
-            </p>
+              <button type="submit">Save alias</button>
+            </form>
             {aliasFeedback === undefined ? null : (
               <p
-                class={
-                  aliasFeedback.kind === 'ok'
-                    ? 'form-status form-status-ok'
-                    : 'form-status form-status-error'
-                }
+                class={aliasFeedback.kind === 'ok' ? 'saved' : 'alias-error'}
                 role={aliasFeedback.kind === 'ok' ? 'status' : 'alert'}
               >
                 {aliasFeedback.message}
               </p>
             )}
             {state.identity.error === undefined ? null : (
-              <p class="form-status form-status-error" role="alert">
-                {state.identity.error}
-              </p>
+              <p class="alias-error" role="alert">{state.identity.error}</p>
             )}
-          </form>
-
-          <p class="note">
-            <strong>Debugging infobar</strong>
-            Chrome shows “TabPilot started debugging this browser” while the debugger is attached.
-            TabPilot detaches after 30 seconds of idle time so that bar stays brief, then attaches again on the next action.
-          </p>
-
-          <form class="form" onSubmit={(event) => { void saveIdle(event); }}>
-            <label>
-              Idle detach timeout (seconds)
-              <input
-                type="number"
-                min="0"
-                step="1"
-                value={idleSeconds}
-                onInput={(event) => { setIdleSeconds(event.currentTarget.value); }}
-              />
-            </label>
-            <button type="submit" class="primary">Save timeout</button>
-            <p class="meta">0 keeps the debugger attached. 30 seconds is the idle detach default.</p>
-          </form>
-
-          <p class="section-label">Origin rules</p>
-          <form class="form" onSubmit={(event) => { void addRule(event); }}>
-            <label>
-              Origin
-              <input
-                value={originInput}
-                placeholder="https://example.com"
-                onInput={(event) => { setOriginInput(event.currentTarget.value); }}
-              />
-            </label>
-            <div class="form-row">
-              <label>
-                Rule
-                <select
-                  value={ruleDecision}
-                  onChange={(event) => { setRuleDecision(event.currentTarget.value as StoredDecision); }}
-                >
-                  <option value="always">Always allow</option>
-                  <option value="allow_agent">Allow for agent</option>
-                  <option value="block">Block</option>
-                </select>
-              </label>
-              {ruleDecision === 'allow_agent' ? (
-                <label>
-                  Agent
-                  <input
-                    value={agentInput}
-                    placeholder="codex"
-                    onInput={(event) => { setAgentInput(event.currentTarget.value); }}
-                  />
-                </label>
-              ) : null}
-            </div>
-            <button type="submit" class="primary">Add origin rule</button>
-          </form>
-          {rules.length === 0 ? <p class="empty">No saved allow or block rules.</p> : null}
-          {rules.map((rule) => (
-            <div class="rule" key={`${rule.origin}:${rule.decision}:${rule.agent ?? ''}`}>
-              <span>
-                {rule.origin}
-                {' · '}
-                {decisionLabel(rule.decision, rule.agent)}
-              </span>
-              <button type="button" class="ghost" onClick={() => { void removeRule(rule); }}>
-                Remove
-              </button>
-            </div>
-          ))}
-
-          <p class="section-label">eval_js</p>
-          <form class="form" onSubmit={(event) => { void addEvalOrigin(event); }}>
-            <label>
-              Allow eval_js on origin
-              <input
-                value={evalOrigin}
-                placeholder="https://example.com"
-                onInput={(event) => { setEvalOrigin(event.currentTarget.value); }}
-              />
-            </label>
-            <button type="submit" class="primary">Add eval_js origin</button>
-          </form>
-          {evalOrigins.length === 0 ? (
-            <p class="empty">eval_js stays available until you turn it off for an origin.</p>
-          ) : (
-            evalOrigins.map((origin) => (
-              <label class="setting-row" key={origin}>
-                <span>{origin}</span>
-                <input
-                  type="checkbox"
-                  checked={evalJs[origin] !== false}
-                  onChange={(event) => { void setEval(origin, event.currentTarget.checked); }}
-                  aria-label={`Allow eval_js on ${origin}`}
-                />
-              </label>
-            ))
-          )}
+          </div>
+          <div class="card"><h3>Site Approval Rules</h3><p class="meta">Manage access for specific sites and agents.</p>
+            <form class="inline-form" onSubmit={(event) => { void addRule(event); }}><input aria-label="Origin" value={originInput} placeholder="https://example.com" onInput={(event) => { setOriginInput(event.currentTarget.value); }} /><select aria-label="Decision" value={ruleDecision} onChange={(event) => { setRuleDecision(event.currentTarget.value as StoredDecision); }}><option value="always">Always allow</option><option value="allow_agent">Allow agent</option><option value="block">Block</option></select>{ruleDecision === 'allow_agent' ? <input aria-label="Agent" value={agentInput} placeholder="Agent name" onInput={(event) => { setAgentInput(event.currentTarget.value); }} /> : null}<button type="submit" class="primary">Add</button></form>
+            {rules.length === 0 ? <p class="empty-copy">No saved rules.</p> : <div class="rule-list">{rules.map((rule) => <div class="rule" key={`${rule.origin}:${rule.decision}:${rule.agent ?? ''}`}><span class="mono origin" title={rule.origin}>{rule.origin}</span><span class={rule.decision === 'block' ? 'badge rule-block' : 'badge'}>{decisionLabel(rule.decision, rule.agent)}</span><button type="button" class="remove" aria-label={`Remove rule for ${rule.origin}`} onClick={() => { void removeRule(rule); }}>×</button></div>)}</div>}
+          </div>
+          <div class="card"><h3>JavaScript <code>(eval_js)</code> Access</h3><p class="meta">Control JavaScript access per origin.</p>
+            <form class="inline-form" onSubmit={(event) => { void addEvalOrigin(event); }}><input aria-label="JavaScript origin" value={evalOrigin} placeholder="https://example.com" onInput={(event) => { setEvalOrigin(event.currentTarget.value); }} /><button type="submit" class="primary">Add</button></form>
+            {evalOrigins.length === 0 ? <p class="empty-copy">Available by default until disabled for an origin.</p> : <div class="rule-list">{evalOrigins.map((origin) => <div class="rule" key={origin}><span class="mono origin" title={origin}>{origin}</span><button type="button" class="switch" role="switch" aria-label={`Allow eval_js on ${origin}`} aria-checked={evalJs[origin] !== false} onClick={() => { void setEval(origin, evalJs[origin] === false); }}><span /></button></div>)}</div>}
+          </div>
+          <div class="card"><h3>Debugger Idle Detach</h3><p class="meta">Detach after inactivity. Set to 0 to stay attached.</p><form class="inline-form idle-form" onSubmit={(event) => { void saveIdle(event); }}><input aria-label="Idle detach timeout in seconds" type="number" min="0" step="1" value={idleSeconds} onInput={(event) => { setIdleSeconds(event.currentTarget.value); setIdleSaved(false); }} /><span class="meta">seconds</span><button type="submit">Save</button>{idleSaved ? <span class="saved" role="status">Saved</span> : null}</form></div>
+          <div class="note"><strong>Debugger infobar</strong><p>Chrome shows a debugging bar while TabPilot is attached. By default, it detaches after 30 seconds of inactivity and reconnects on the next action.</p></div>
         </section>
       ) : null}
     </div>

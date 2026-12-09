@@ -155,9 +155,10 @@ Global CLI flags: `--session <name>`, `--agent <name>`, `--browser <alias|browse
 
 You stay in control of a `debugger` + `nativeMessaging` + `<all_urls>` extension:
 
-- **Per-site approval.** The first action on a new origin waits (up to 120 seconds) for Allow once, Allow for this agent, Always, or Block.
+- **Per-site approval.** By default, the first action on a new origin waits (up to 120 seconds) for Allow once, Allow for this agent, Always, or Block.
 - **Blocklist.** Banking, payment, password-manager, and government-ID domains, plus your own patterns. Enterprise policy uses `managed_schema.json` (`blockedUrlPatterns`, `allowedAgents`), the same shape as a managed Chromium policy.
-- **High-risk confirmation.** Clicks whose accessible name matches pay, buy, place order, send, delete, transfer, publish, or submit payment need a user OK on sites that are not allowlisted.
+- **High-risk confirmation.** By default, clicks whose accessible name matches pay, buy, place order, send, delete, transfer, publish, or submit payment need a user OK on sites that are not allowlisted.
+- **YOLO Mode.** Enable it from the side panel to auto-approve eligible site and high-risk prompts. The blocklist, managed agent restrictions, and kill switch still apply.
 - **Passwords and cookies.** TabPilot does not read `input[type=password]` values, autofill cards, read `chrome://` or other extension pages, or read cookies through the API.
 - **Visible overlay.** A coloured border, the agent name, and an animated cursor sit on every tab being driven.
 - **Kill switch.** `Cmd+Shift+.` (or the side-panel button) detaches every debugger, rejects queued calls, and pauses sessions until you resume.

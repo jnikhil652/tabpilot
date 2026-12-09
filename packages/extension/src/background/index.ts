@@ -34,6 +34,7 @@ export type KillSwitchReason = 'hotkey' | 'panel' | 'resume';
 
 export interface BackgroundState {
   killSwitchActive: boolean;
+  yoloMode: boolean;
   native: NativePortStatus;
   /** Immutable profile id and optional display alias, as last loaded/saved. */
   identity: BrowserIdentitySnapshot;
@@ -265,9 +266,10 @@ export function createBackgroundRuntime(
   });
 
   const getState = async (): Promise<BackgroundState> => {
-    await identity.load();
+    await Promise.all([identity.load(), approvals.init()]);
     return {
       killSwitchActive: tools.killSwitchActive,
+      yoloMode: approvals.yoloMode,
       native: nativePort.status,
       identity: identity.snapshot(),
       sessions: tabGroups.listSessions(),
@@ -284,6 +286,17 @@ export function createBackgroundRuntime(
     switch (type) {
       case 'get_state':
         return getState().then((state) => ({ ok: true, state }));
+
+      case 'set_yolo_mode': {
+        const enabled = asBoolean(message['enabled']);
+        if (enabled === undefined) {
+          return Promise.resolve({ ok: false, error: 'enabled is required' });
+        }
+        return approvals.setYoloMode(enabled).then(() => {
+          broadcast({ type: 'tabpilot_state', payload: { yoloMode: enabled } });
+          return { ok: true, yoloMode: enabled };
+        }).catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
+      }
 
       case 'resolve_approval': {
         const id = asString(message['id']);

@@ -639,6 +639,42 @@ describe('ApprovalManager', () => {
     return { manager, ...chrome };
   }
 
+  it('restores YOLO mode and automatically approves sites and high-risk actions', async () => {
+    const { manager, local, notifications } = managerFor();
+    await local.set({ 'tabpilot.yoloMode': true });
+    await manager.init();
+    expect(manager.yoloMode).toBe(true);
+    await expect(manager.checkOriginAccess('s', 'codex', 'https://example.com')).resolves.toEqual({ decision: 'allow_once' });
+    await expect(manager.requestHighRiskConfirmation({ sessionId: 's', agentName: 'codex', origin: 'https://example.com', description: 'Pay' })).resolves.toBeUndefined();
+    expect(manager.listPending()).toEqual([]);
+    expect(notifications).toEqual([]);
+  });
+
+  it('keeps all URL and agent restrictions active in YOLO mode', async () => {
+    const { manager } = managerFor({ blockedUrlPatterns: ['intranet.corp'], allowedAgents: ['codex'] });
+    await manager.setRule({ origin: 'https://blocked.example', decision: 'block' });
+    await manager.setYoloMode(true);
+    for (const url of ['https://chase.com', 'chrome://settings', 'https://intranet.corp', 'https://blocked.example']) {
+      // oxlint-disable-next-line no-await-in-loop -- verify every restriction
+      await expect(manager.checkOriginAccess('s', 'codex', url)).rejects.toMatchObject({ code: TabPilotErrorCode.BLOCKED_URL });
+    }
+    await expect(manager.checkOriginAccess('s', 'other', 'https://example.com')).rejects.toMatchObject({ code: TabPilotErrorCode.BLOCKED_URL });
+    expect(manager.listPending()).toEqual([]);
+  });
+
+  it('resolves pending site and high-risk approvals when YOLO mode is enabled', async () => {
+    const { manager, local } = managerFor();
+    const site = manager.checkOriginAccess('s', 'codex', 'https://example.com');
+    await waitForPending(manager);
+    const highRisk = manager.requestHighRiskConfirmation({ sessionId: 's', agentName: 'codex', origin: 'https://example.com', description: 'Pay' });
+    await Promise.resolve();
+    await manager.setYoloMode(true);
+    await expect(site).resolves.toEqual({ decision: 'allow_once' });
+    await expect(highRisk).resolves.toBeUndefined();
+    expect(manager.listPending()).toEqual([]);
+    expect((await local.get('tabpilot.yoloMode'))['tabpilot.yoloMode']).toBe(true);
+  });
+
   it('rejects blocked URLs and managed policy before asking the user', async () => {
     const blocked = managerFor();
     await expect(

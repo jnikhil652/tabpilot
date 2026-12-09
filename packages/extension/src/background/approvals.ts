@@ -30,6 +30,7 @@ import { NEXT_STEPS, ToolError } from './errors.js';
 /** `chrome.storage.local` keys owned by this module. */
 export const APPROVALS_STORAGE_KEY = 'tabpilot.approvals';
 export const SITE_SETTINGS_STORAGE_KEY = 'tabpilot.siteSettings';
+export const YOLO_MODE_STORAGE_KEY = 'tabpilot.yoloMode';
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 
 export type ApprovalDecision = 'allow_once' | 'allow_agent' | 'always' | 'block' | 'deny';
@@ -98,9 +99,16 @@ interface NotificationsLike {
 }
 
 interface ChromeLike {
-  storage?: { local?: StorageAreaLike; managed?: StorageAreaLike };
+  storage?: { local?: StorageAreaLike; managed?: StorageAreaLike; onChanged?: {
+    addListener(listener: (changes: Record<string, { newValue?: unknown }>, area: string) => void): void;
+    removeListener?(listener: (changes: Record<string, { newValue?: unknown }>, area: string) => void): void;
+  } };
   runtime?: RuntimeLike;
   notifications?: NotificationsLike;
+  action?: {
+    setBadgeText?: (details: { text: string }) => unknown;
+    setBadgeBackgroundColor?: (details: { color: string }) => unknown;
+  };
 }
 
 interface PendingEntry {
@@ -339,6 +347,12 @@ export class ApprovalManager {
   #managed?: ManagedPolicy;
   #managedLoaded = false;
   #panelOpen = false;
+  #yoloMode = false;
+  readonly #onStorageChanged = (changes: Record<string, { newValue?: unknown }>, area: string): void => {
+    if (area === 'local' && changes[YOLO_MODE_STORAGE_KEY] !== undefined) {
+      this.#applyYoloMode(changes[YOLO_MODE_STORAGE_KEY]?.newValue === true);
+    }
+  };
 
   constructor(options: ApprovalManagerOptions = {}) {
     this.#chrome =
@@ -350,6 +364,32 @@ export class ApprovalManager {
     this.#logger =
       options.logger ?? ((message: string): void => void console.warn(`[tabpilot] ${message}`));
     this.#onDecision = options.onDecision;
+    this.#chrome.storage?.onChanged?.addListener(this.#onStorageChanged);
+  }
+
+  async init(): Promise<void> {
+    await this.#ensureLoaded();
+  }
+
+  get yoloMode(): boolean {
+    return this.#yoloMode;
+  }
+
+  async setYoloMode(enabled: boolean): Promise<void> {
+    await this.#ensureLoaded();
+    await this.#chrome.storage?.local?.set({ [YOLO_MODE_STORAGE_KEY]: enabled });
+    this.#applyYoloMode(enabled);
+  }
+
+  #applyYoloMode(enabled: boolean): void {
+    this.#yoloMode = enabled;
+    if (enabled) {
+      for (const [id, entry] of this.#pending) {
+        if (entry.info.kind === 'site' || entry.info.kind === 'high_risk') {
+          void this.resolveApproval(id, 'allow_once');
+        }
+      }
+    }
   }
 
   /** Tell the manager whether the side panel is currently visible. */
@@ -494,6 +534,9 @@ export class ApprovalManager {
     if (evaluation.outcome === 'deny') {
       throw new ToolError(evaluation.code, evaluation.message, evaluation.nextStep);
     }
+    if (this.#yoloMode) {
+      return { decision: 'allow_once' };
+    }
 
     const origin = originOf(url);
     if (origin === undefined) {
@@ -538,6 +581,9 @@ export class ApprovalManager {
     tabId?: number;
   }): Promise<void> {
     await this.#ensureLoaded();
+    if (this.#yoloMode) {
+      return;
+    }
     if (
       findOriginRules(input.origin, this.#rules).some((rule) => rule.decision === 'always')
     ) {
@@ -613,6 +659,7 @@ export class ApprovalManager {
       return false;
     }
     this.#pending.delete(id);
+    this.#syncBadge();
     if (entry.timer !== undefined) {
       clearTimeout(entry.timer);
     }
@@ -634,6 +681,7 @@ export class ApprovalManager {
   ): void {
     for (const [id, entry] of this.#pending) {
       this.#pending.delete(id);
+      this.#syncBadge();
       if (entry.timer !== undefined) {
         clearTimeout(entry.timer);
       }
@@ -645,6 +693,7 @@ export class ApprovalManager {
   /** Stop every timer; used by tests and the kill switch. */
   dispose(): void {
     this.cancelAll();
+    this.#chrome.storage?.onChanged?.removeListener?.(this.#onStorageChanged);
   }
 
   // -- internals ------------------------------------------------------------
@@ -661,8 +710,9 @@ export class ApprovalManager {
     const local = this.#chrome.storage?.local;
     if (local !== undefined) {
       try {
-        const raw = await local.get(APPROVALS_STORAGE_KEY);
+        const raw = await local.get([APPROVALS_STORAGE_KEY, YOLO_MODE_STORAGE_KEY]);
         this.#rules = normalizeRules(raw[APPROVALS_STORAGE_KEY]);
+        this.#applyYoloMode(raw[YOLO_MODE_STORAGE_KEY] === true);
       } catch (cause) {
         this.#logger(`cannot read approval rules: ${messageOf(cause)}`);
       }
@@ -752,6 +802,7 @@ export class ApprovalManager {
       if (this.#timeoutMs > 0) {
         const timer = setTimeout(() => {
           this.#pending.delete(info.id);
+          this.#syncBadge();
           reject(
             new ToolError(
               TabPilotErrorCode.APPROVAL_TIMEOUT,
@@ -772,11 +823,26 @@ export class ApprovalManager {
       }
 
       this.#pending.set(info.id, entry);
+      this.#syncBadge();
       this.#notifyPanel({ type: 'approval_pending', approval: info });
       if (!this.#panelOpen) {
         this.#showNotification(info);
       }
     });
+  }
+
+  #syncBadge(): void {
+    try {
+      const action = this.#chrome.action;
+      if (this.#pending.size > 0) {
+        void Promise.resolve(action?.setBadgeBackgroundColor?.({ color: '#f59e0b' })).catch(() => {});
+      }
+      void Promise.resolve(
+        action?.setBadgeText?.({ text: this.#pending.size > 0 ? '!' : '' }),
+      ).catch(() => {});
+    } catch {
+      // The toolbar badge is best effort.
+    }
   }
 
   #notifyPanel(message: Record<string, unknown>): void {
@@ -804,7 +870,7 @@ export class ApprovalManager {
     try {
       const created = notifications.create(`tabpilot-approval-${info.id}`, {
         type: 'basic',
-        iconUrl: 'icons/icon.svg',
+        iconUrl: 'icons/icon-128.png',
         title: 'TabPilot needs your approval',
         message: info.description,
         priority: 2,
