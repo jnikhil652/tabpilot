@@ -60,6 +60,15 @@ export interface DaemonClientOptions {
   logger?: (message: string) => void;
 }
 
+export interface CallToolOptions {
+  /**
+   * Fail rather than reroute if the session's selected browser id changed
+   * between an explicit selection and this action (for example when a
+   * concurrent client repinned the same named session).
+   */
+  expectedBrowserId?: string;
+}
+
 export interface DaemonHelloAck {
   sessionId: string;
   tabGroupLabel?: string;
@@ -275,6 +284,7 @@ export class DaemonClient {
     tool: ToolName,
     args: Record<string, unknown>,
     timeoutMs?: number,
+    options: CallToolOptions = {},
   ): Promise<ToolResultMessage> {
     const id = `call_${randomUUID()}`;
     const timeout = timeoutMs ?? this.defaultToolTimeoutMs;
@@ -310,18 +320,21 @@ export class DaemonClient {
 
       this.pending.set(id, { resolve, timer });
 
+      const message: Record<string, unknown> = {
+        v: PROTOCOL_VERSION,
+        id,
+        type: 'tool_call',
+        sessionId: ack.sessionId,
+        tool,
+        args,
+        timeoutMs: timeout,
+      };
+      if (options.expectedBrowserId !== undefined) {
+        message['expectedBrowserId'] = options.expectedBrowserId;
+      }
+
       try {
-        socket.write(
-          encodeNdjson({
-            v: PROTOCOL_VERSION,
-            id,
-            type: 'tool_call',
-            sessionId: ack.sessionId,
-            tool,
-            args,
-            timeoutMs: timeout,
-          }),
-        );
+        socket.write(encodeNdjson(message));
       } catch (cause) {
         this.settle(id, {
           type: 'tool_result',

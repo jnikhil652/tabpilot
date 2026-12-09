@@ -78,8 +78,8 @@ gif_creator, browser_batch, list_connected_browsers, select_browser, switch_brow
 **Processes**
 1. **Extension** (TypeScript, MV3). Does every browser action. It never trusts anything except the native port.
 2. **`tabpilot host`**: started by Chrome through native messaging, one per browser profile. A thin relay from
-   Chrome's 4-byte-length-prefixed JSON on stdio to the daemon socket. It registers as `{browser, profile,
-   extVersion}`.
+   Chrome's 4-byte-length-prefixed JSON on stdio to the daemon socket. It registers `{browserId, browserAlias?,
+   browser, profile, extVersion}`, forwarding the extension's immutable id and optional alias.
 3. **`tabpilotd`**: a long-lived broker, started on demand by the first CLI (or optional MCP) call. It holds sessions, routes
    calls to the right browser, enforces locks, writes the audit log and buffers big payloads.
 4. **`tabpilot` CLI** (primary): the tools as shell subcommands with JSON output, e.g.
@@ -110,7 +110,11 @@ Unix socket with mode `0600`, so it is limited to the user's own processes. Ther
   one OS-level focus exists. Agent clicks go through CDP `Input.dispatch*` without needing focus where possible.
 - **Session end**: when the MCP connection closes, the group is collapsed and kept for 10 min, then closed.
   "Keep tabs" in the side panel pins it.
-- **Multiple browsers/profiles**: `list_browsers` / `select_browser`. The default is the last-focused browser.
+- **Multiple browsers/profiles**: every extension profile has an immutable `browserId` (`br_profile_<uuid>`,
+  persisted in `chrome.storage.local`) and an optional alias set in the side panel. `list_browsers` shows both;
+  `select_browser` / `--browser` accepts either. A pinned session never silently falls back to another profile —
+  it fails with `NO_BROWSER_CONNECTED` until that profile reconnects or the session is reselected. Only unpinned
+  sessions use the last-focused browser.
 
 ---
 
@@ -138,7 +142,7 @@ Unix socket with mode `0600`, so it is limited to the user's own processes. Ther
 | `resize_window` | `chrome.windows.update` |
 | `gif_record` | start / stop / export: offscreen doc + gif.js, frames on every action plus before/after frames. Saves to `~/Downloads/tabpilot/` |
 | `batch` | run a list of the calls above in one round-trip and stop at the first error |
-| `list_browsers` / `select_browser` | multi-profile routing |
+| `list_browsers` / `select_browser` | multi-profile routing by immutable `browserId` or alias; pinned sessions do not fall back |
 | `dialog` | read/accept/dismiss JS dialogs through CDP `Page.handleJavaScriptDialog`, so an `alert()` can't wedge the session (a known Claude in Chrome pain point) |
 
 **Result conventions**

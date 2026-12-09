@@ -55,6 +55,24 @@ export const BatchableToolNameSchema = z.enum(asZodEnum(BATCHABLE_TOOL_NAMES));
 /** `ref_1`, `ref_2`, … minted by the content script for one tab. */
 export const RefSchema = z.string().regex(/^ref_[1-9]\d*$/, 'expected a ref id like ref_1');
 
+/**
+ * A user-facing browser alias. Aliases are trimmed, 1–64 characters, start
+ * with an ASCII letter or digit, and otherwise contain only letters, digits,
+ * hyphens and underscores. Matching is case-insensitive, but the spelling the
+ * extension reports is preserved for display.
+ */
+export const BrowserAliasSchema = z
+  .string()
+  .trim()
+  .min(1, 'browser alias must be 1–64 characters')
+  .max(64, 'browser alias must be 1–64 characters')
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
+    'browser alias must start with a letter or digit and use only letters, digits, hyphens or underscores',
+  );
+
+export type BrowserAlias = z.infer<typeof BrowserAliasSchema>;
+
 const tabIdField = {
   tabId: z.number().int().nonnegative().optional(),
 };
@@ -412,6 +430,7 @@ export const ListBrowsersOutputSchema = z.object({
   browsers: z.array(
     z.object({
       browserId: z.string(),
+      browserAlias: BrowserAliasSchema.optional(),
       browser: z.string(),
       profile: z.string(),
       focused: z.boolean(),
@@ -420,11 +439,20 @@ export const ListBrowsersOutputSchema = z.object({
   ),
 });
 
-export const SelectBrowserInputSchema = z.object({
-  browserId: z.string().min(1),
-});
+export const SelectBrowserInputSchema = z
+  .object({
+    /** Exact stable id, or (for convenience) an alias selector. */
+    browserId: z.string().min(1).optional(),
+    /** Alias selector; exact ids are still preferred when both forms are supplied. */
+    browserAlias: BrowserAliasSchema.optional(),
+  })
+  .refine(
+    (value) => value.browserId !== undefined || value.browserAlias !== undefined,
+    'select_browser needs browserId or browserAlias',
+  );
 export const SelectBrowserOutputSchema = z.object({
   browserId: z.string().min(1),
+  browserAlias: BrowserAliasSchema.optional(),
 });
 
 export const DialogInputSchema = z.object({
@@ -533,8 +561,9 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   resize_window: 'Resize the browser window.',
   gif_record: 'Start, stop, or export a GIF of the tab.',
   batch: 'Run several tool calls in one round-trip.',
-  list_browsers: 'List connected browser profiles.',
-  select_browser: 'Pin the session to a connected browser profile.',
+  list_browsers: 'List connected browser profiles with their stable id and optional alias.',
+  select_browser:
+    'Pin the session to a connected browser profile by exact browserId or case-insensitive alias.',
   dialog: 'Read, accept, or dismiss a JavaScript dialog.',
   fetch_handle: 'Fetch a large result previously stored by the daemon.',
 };

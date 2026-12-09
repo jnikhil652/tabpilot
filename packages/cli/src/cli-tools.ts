@@ -238,7 +238,10 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
   list_browsers: { positionals: [], flags: {} },
   select_browser: {
     positionals: ['browserId'],
-    flags: { 'browser-id': flag('browserId', 'string') },
+    flags: {
+      'browser-id': flag('browserId', 'string'),
+      'browser-alias': flag('browserAlias', 'string'),
+    },
   },
   dialog: {
     positionals: ['action'],
@@ -569,6 +572,15 @@ function writeJson(
   write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** The canonical id from a `select_browser` result, for the action guard. */
+function selectedBrowserId(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const id = (value as Record<string, unknown>)['browserId'];
+  return typeof id === 'string' && id !== '' ? id : undefined;
+}
+
 /**
  * Run one tool from the command line. Prints a JSON object to stdout and
  * returns the process exit code (0 on `ok: true`, 1 on an error).
@@ -609,7 +621,9 @@ export async function runToolCli(
       await client.connect();
     }
 
+    let expectedBrowserId: string | undefined;
     if (parsed.browser !== undefined && parsed.browser !== '') {
+      // Accept an immutable browserId or a case-insensitive alias.
       const selected = await client.callTool('select_browser', {
         browserId: parsed.browser,
       });
@@ -623,9 +637,17 @@ export async function runToolCli(
         });
         return 1;
       }
+      expectedBrowserId = selectedBrowserId(selected.result);
     }
 
-    const result = await client.callTool(parsed.tool, parsed.args);
+    // Guard the two-step selection: if a concurrent client repins this named
+    // session before the action lands, fail instead of rerouting.
+    const result = await client.callTool(
+      parsed.tool,
+      parsed.args,
+      undefined,
+      expectedBrowserId === undefined ? {} : { expectedBrowserId },
+    );
     if (!result.ok) {
       writeJson(out, {
         ok: false,
@@ -674,6 +696,8 @@ export function toolUsage(toolName: string): string {
   if (flags.length > 0) {
     lines.push(`  options: ${flags.map((name) => `--${name}`).join(' ')}`);
   }
-  lines.push('  global: --session <name> --agent <name> --browser <id> --json <object>');
+  lines.push(
+    '  global: --session <name> --agent <name> --browser <id|alias> --json <object>',
+  );
   return lines.join('\n');
 }

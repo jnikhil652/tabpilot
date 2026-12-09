@@ -21,6 +21,7 @@ import {
   checkEvalJsSafety,
   createToolError,
   encodeNdjson,
+  type HelloMessage,
   HelloMessageSchema,
   isUrlBlocked,
   NdjsonDecoder,
@@ -34,7 +35,11 @@ import {
 import { AuditLogger, type AuditStatus } from './audit.js';
 import { getAuditDir, getPayloadsDir, getPidPath, getSocketPath, ensurePrivateDir } from './paths.js';
 import { PayloadStore } from './payload-store.js';
-import { deriveBrowserId, SessionManager } from './sessions.js';
+import {
+  type ConnectedBrowser,
+  deriveBrowserId,
+  SessionManager,
+} from './sessions.js';
 
 export type KillSwitchReason = 'hotkey' | 'panel' | 'resume';
 export type ApprovalDecision = ApprovalResponseMessage['decision'];
@@ -82,6 +87,8 @@ interface CallRecord {
   agent: string;
   tool: string;
   args: Record<string, unknown>;
+  /** Optional exact-browser guard carried by an explicit CLI `--browser`. */
+  expectedBrowserId?: string;
   peer: Peer;
   startedAt: number;
   settled: boolean;
@@ -440,48 +447,27 @@ export class TabPilotDaemon {
   }
 
   private handleHello(peer: Peer, raw: Record<string, unknown>): void {
-    if (peer.role !== undefined) {
-      // One handshake per connection.
-      this.dropPeer(peer);
-      return;
-    }
-
-    const id = typeof raw['id'] === 'string' ? raw['id'] : randomUUID();
     const parsed = HelloMessageSchema.safeParse(raw);
     if (!parsed.success) {
       this.dropPeer(peer);
       return;
     }
     const hello = parsed.data;
+    const id = typeof raw['id'] === 'string' ? raw['id'] : randomUUID();
+
+    if (peer.role !== undefined) {
+      // A host may send hello again to refresh its alias or report a changed
+      // identity on the same connection. Clients keep one handshake.
+      if (peer.role === 'host' && hello.role === 'host') {
+        this.registerHost(peer, hello, id);
+        return;
+      }
+      this.dropPeer(peer);
+      return;
+    }
 
     if (hello.role === 'host') {
-      const browser = hello.browser ?? 'chrome';
-      const profile = hello.profile ?? 'Default';
-      const browserId = hello.browserId ?? deriveBrowserId(browser, profile);
-      peer.role = 'host';
-      peer.browserId = browserId;
-
-      const previous = this.hosts.get(browserId);
-      if (previous !== undefined && previous !== peer) {
-        this.hosts.delete(browserId);
-        this.dropPeer(previous);
-      }
-      this.hosts.set(browserId, peer);
-      this.sessions.registerBrowser({
-        browserId,
-        browser,
-        profile,
-        extVersion: hello.extVersion,
-      });
-
-      this.send(peer, {
-        v: PROTOCOL_VERSION,
-        id,
-        type: 'hello_ack',
-        protocolVersion: PROTOCOL_VERSION,
-        browserId,
-        killSwitchActive: this.killSwitch,
-      });
+      this.registerHost(peer, hello, id);
       return;
     }
 
@@ -509,6 +495,60 @@ export class TabPilotDaemon {
       ack['browserId'] = activeBrowser;
     }
     this.send(peer, ack);
+  }
+
+  private registerHost(
+    peer: Peer,
+    hello: HelloMessage,
+    id: string,
+  ): void {
+    const browser = hello.browser ?? 'chrome';
+    const profile = hello.profile ?? 'Default';
+    const browserId = hello.browserId ?? deriveBrowserId(browser, profile);
+    const sameRegistration =
+      peer.role === 'host' &&
+      peer.browserId === browserId &&
+      this.hosts.get(browserId) === peer;
+
+    // If this connection changed identity, forget the old registry entry so no
+    // stale profile is left behind.
+    const previousIdentity = peer.browserId;
+    if (
+      peer.role === 'host' &&
+      previousIdentity !== undefined &&
+      previousIdentity !== browserId &&
+      this.hosts.get(previousIdentity) === peer
+    ) {
+      this.hosts.delete(previousIdentity);
+      this.sessions.unregisterBrowser(previousIdentity);
+    }
+
+    const previous = this.hosts.get(browserId);
+    if (previous !== undefined && previous !== peer) {
+      this.hosts.delete(browserId);
+      this.dropPeer(previous);
+    }
+    peer.role = 'host';
+    peer.browserId = browserId;
+    this.hosts.set(browserId, peer);
+    this.sessions.registerBrowser({
+      browserId,
+      browser,
+      profile,
+      browserAlias: hello.browserAlias,
+      extVersion: hello.extVersion,
+      // A repeated hello may rename an alias; it must not steal focus.
+      focused: !sameRegistration,
+    });
+
+    this.send(peer, {
+      v: PROTOCOL_VERSION,
+      id,
+      type: 'hello_ack',
+      protocolVersion: PROTOCOL_VERSION,
+      browserId,
+      killSwitchActive: this.killSwitch,
+    });
   }
 
   private async handleToolCall(peer: Peer, raw: Record<string, unknown>): Promise<void> {
@@ -551,6 +591,10 @@ export class TabPilotDaemon {
     }
 
     const session = this.sessions.getSession(peer.sessionId);
+    const expectedBrowserId =
+      typeof raw['expectedBrowserId'] === 'string' && raw['expectedBrowserId'] !== ''
+        ? raw['expectedBrowserId']
+        : undefined;
     const record: CallRecord = {
       key: `${peer.sessionId}:${id}:${randomBytes(3).toString('hex')}`,
       id,
@@ -558,6 +602,7 @@ export class TabPilotDaemon {
       agent: session?.agentName ?? 'unknown-agent',
       tool,
       args,
+      ...(expectedBrowserId === undefined ? {} : { expectedBrowserId }),
       peer,
       startedAt: Date.now(),
       settled: false,
@@ -643,6 +688,21 @@ export class TabPilotDaemon {
     }
 
     const browserId = this.sessions.getActiveBrowser(record.sessionId);
+    if (
+      record.expectedBrowserId !== undefined &&
+      browserId !== undefined &&
+      browserId !== record.expectedBrowserId
+    ) {
+      return {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INVALID_ARGS,
+          `the session's browser changed from "${record.expectedBrowserId}" to "${browserId}" before this call — re-select the browser and retry`,
+          'call list_browsers, then select_browser with the exact browserId or alias',
+          { expectedBrowserId: record.expectedBrowserId, actualBrowserId: browserId },
+        ),
+      };
+    }
     if (browserId === undefined || !this.hosts.has(browserId)) {
       return {
         ok: false,
@@ -674,6 +734,9 @@ export class TabPilotDaemon {
     if (tool === 'list_browsers') {
       const browsers = this.sessions.listBrowsers().map((browser) => ({
         browserId: browser.browserId,
+        ...(browser.browserAlias === undefined
+          ? {}
+          : { browserAlias: browser.browserAlias }),
         browser: browser.browser,
         profile: browser.profile,
         focused: browser.focused,
@@ -683,15 +746,33 @@ export class TabPilotDaemon {
     }
 
     if (tool === 'select_browser') {
-      const browserId = args['browserId'];
-      if (typeof browserId !== 'string' || browserId === '') {
-        return this.invalidArgs(tool, 'browserId is required');
+      const id = args['browserId'];
+      const alias = args['browserAlias'];
+      const selector =
+        typeof id === 'string' && id !== ''
+          ? id
+          : typeof alias === 'string' && alias !== ''
+            ? alias
+            : undefined;
+      if (selector === undefined) {
+        return this.invalidArgs(tool, 'browserId or browserAlias is required');
       }
-      if (!this.sessions.listBrowsers().some((browser) => browser.browserId === browserId)) {
-        return this.invalidArgs(tool, `no connected browser "${browserId}" — call list_browsers`);
+      const found = this.findBrowser(selector);
+      if ('failure' in found) {
+        return found.failure;
       }
-      this.sessions.selectBrowser(record.sessionId, browserId);
-      return { ok: true, result: { browserId }, _meta: { untrusted: false } };
+      const browser = found.browser;
+      this.sessions.selectBrowser(record.sessionId, browser.browserId);
+      return {
+        ok: true,
+        result: {
+          browserId: browser.browserId,
+          ...(browser.browserAlias === undefined
+            ? {}
+            : { browserAlias: browser.browserAlias }),
+        },
+        _meta: { untrusted: false },
+      };
     }
 
     const handle = args['handle'];
@@ -710,6 +791,68 @@ export class TabPilotDaemon {
       ok: true,
       result: stored.data,
       _meta: { untrusted: stored.meta['untrusted'] === true, handle },
+    };
+  }
+
+  /**
+   * Exact immutable id first, then an exact case-insensitive alias. A missing
+   * or duplicated alias fails with the connected ids so the caller can choose.
+   */
+  private findBrowser(
+    selector: string,
+  ): { browser: ConnectedBrowser } | { failure: ToolResultPayload } {
+    const browsers = this.sessions.listBrowsers();
+    const exact = browsers.find((browser) => browser.browserId === selector);
+    if (exact !== undefined) {
+      return { browser: exact };
+    }
+
+    const lowered = selector.toLowerCase();
+    const aliasMatches = browsers.filter(
+      (browser) => browser.browserAlias?.toLowerCase() === lowered,
+    );
+    const candidates = aliasMatches.map((browser) => ({
+      browserId: browser.browserId,
+      ...(browser.browserAlias === undefined ? {} : { browserAlias: browser.browserAlias }),
+    }));
+
+    if (aliasMatches.length === 1) {
+      const browser = aliasMatches[0];
+      if (browser !== undefined) {
+        return { browser };
+      }
+    }
+    if (aliasMatches.length > 1) {
+      return {
+        failure: {
+          ok: false,
+          error: createToolError(
+            TabPilotErrorCode.INVALID_ARGS,
+            `browser alias "${selector}" matches ${aliasMatches.length} connected profiles — choose one by exact browserId`,
+            'call list_browsers, then select_browser with the exact browserId',
+            { candidates },
+          ),
+        },
+      };
+    }
+
+    return {
+      failure: {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INVALID_ARGS,
+          `no connected browser matches "${selector}" — call list_browsers to see connected profiles`,
+          'call list_browsers, then select_browser with the exact browserId or alias',
+          {
+            available: browsers.map((browser) => ({
+              browserId: browser.browserId,
+              ...(browser.browserAlias === undefined
+                ? {}
+                : { browserAlias: browser.browserAlias }),
+            })),
+          },
+        ),
+      },
     };
   }
 

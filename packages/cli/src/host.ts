@@ -27,6 +27,7 @@ export interface HostRegistration {
   extVersion: string;
   browserVersion?: string;
   browserId?: string;
+  browserAlias?: string;
 }
 
 export interface HostBridgeOptions {
@@ -37,7 +38,18 @@ export interface HostBridgeOptions {
   /** Defaults to `0.0.0`. */
   extVersion?: string;
   browserVersion?: string;
+  /** Stable extension identity, when a caller already knows it. */
+  browserId?: string;
+  /** Optional profile alias, when a caller already knows it. */
+  browserAlias?: string;
   hostVersion?: string;
+  /**
+   * Production native hosts wait for the extension's own `hello` before the
+   * first daemon registration, so a placeholder identity can never evict a
+   * real profile during startup. Injected test fixtures keep the immediate
+   * registration behaviour by default.
+   */
+  awaitExtensionIdentity?: boolean;
   /** First reconnect delay. Default 100 ms. */
   reconnectDelayMs?: number;
   /** Reconnect delay cap. Default 2 s. */
@@ -92,6 +104,8 @@ export function createHostBridge(
     profile: options.profile ?? 'Default',
     extVersion: options.extVersion ?? '0.0.0',
     browserVersion: options.browserVersion,
+    ...(options.browserId === undefined ? {} : { browserId: options.browserId }),
+    ...(options.browserAlias === undefined ? {} : { browserAlias: options.browserAlias }),
   };
 
   let socket: net.Socket | undefined;
@@ -99,6 +113,8 @@ export function createHostBridge(
   let nativeDecoder = new NativeMessageDecoder();
   let connected = false;
   let closed = false;
+  let registered = false;
+  let extensionIdentityKnown = false;
   let reconnectAttempt = 0;
   let reconnectTimer: NodeJS.Timeout | undefined;
   const queued: unknown[] = [];
@@ -122,6 +138,9 @@ export function createHostBridge(
     if (registration.browserId !== undefined) {
       hello['browserId'] = registration.browserId;
     }
+    if (registration.browserAlias !== undefined) {
+      hello['browserAlias'] = registration.browserAlias;
+    }
     try {
       target.write(encodeNdjson(hello));
     } catch (cause) {
@@ -140,8 +159,20 @@ export function createHostBridge(
     }
   };
 
+  const flushQueue = (target: net.Socket): void => {
+    while (queued.length > 0) {
+      const queuedMessage = queued.shift();
+      try {
+        target.write(encodeNdjson(queuedMessage));
+      } catch (cause) {
+        log(`tabpilot host: cannot flush queued message: ${messageOf(cause)}`);
+        break;
+      }
+    }
+  };
+
   const forwardToDaemon = (message: unknown): void => {
-    if (socket !== undefined && connected) {
+    if (socket !== undefined && connected && registered) {
       try {
         socket.write(encodeNdjson(message));
         return;
@@ -152,6 +183,12 @@ export function createHostBridge(
     if (queued.length < MAX_QUEUED_MESSAGES) {
       queued.push(message);
     }
+  };
+
+  const registerWithDaemon = (target: net.Socket): void => {
+    sendHello(target);
+    registered = true;
+    flushQueue(target);
   };
 
   const handleExtensionMessage = (message: unknown): void => {
@@ -173,9 +210,14 @@ export function createHostBridge(
             : registration.browserVersion,
         browserId:
           typeof message['browserId'] === 'string' ? message['browserId'] : registration.browserId,
+        // A later hello without an alias means "clear it", not "keep the old".
+        ...(typeof message['browserAlias'] === 'string'
+          ? { browserAlias: message['browserAlias'] }
+          : {}),
       };
+      extensionIdentityKnown = true;
       if (socket !== undefined && connected) {
-        sendHello(socket);
+        registerWithDaemon(socket);
       }
       return;
     }
@@ -213,15 +255,11 @@ export function createHostBridge(
       }
       connected = true;
       reconnectAttempt = 0;
-      sendHello(target);
-      while (queued.length > 0) {
-        const queuedMessage = queued.shift();
-        try {
-          target.write(encodeNdjson(queuedMessage));
-        } catch (cause) {
-          log(`tabpilot host: cannot flush queued message: ${messageOf(cause)}`);
-          break;
-        }
+      registered = false;
+      // In production, never announce a placeholder browser. Wait for the
+      // extension's identity hello; on reconnect the known identity is enough.
+      if (!options.awaitExtensionIdentity || extensionIdentityKnown) {
+        registerWithDaemon(target);
       }
     });
 
@@ -245,6 +283,7 @@ export function createHostBridge(
 
     target.on('close', () => {
       connected = false;
+      registered = false;
       if (socket === target) {
         socket = undefined;
       }
@@ -287,6 +326,7 @@ export function createHostBridge(
     const target = socket;
     socket = undefined;
     connected = false;
+    registered = false;
     if (target !== undefined) {
       target.destroy();
     }
@@ -330,7 +370,10 @@ export async function runNativeHost(options: RunNativeHostOptions = {}): Promise
   const stdout: NodeJS.WritableStream = options.stdout ?? process.stdout;
   const socketPath = options.socketPath ?? getSocketPath();
 
-  const bridge = createHostBridge(stdin, stdout, socketPath, options);
+  const bridge = createHostBridge(stdin, stdout, socketPath, {
+    ...options,
+    awaitExtensionIdentity: true,
+  });
   await new Promise<void>((resolve) => {
     const done = (): void => {
       stdin.removeListener('end', done);

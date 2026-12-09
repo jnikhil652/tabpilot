@@ -66,12 +66,14 @@ First message on every connection. The host **terminates** the extension's nativ
 
 | `payload.role` | Who sends it | `payload` fields |
 |---|---|---|
-| `extension` | extension → host | `browser`, `profile`, `extVersion`, `browserVersion` |
-| `host` | host → daemon | those four, plus `hostVersion` |
+| `extension` | extension → host | `browser`, `profile`, `browserId`, optional `browserAlias`, `extVersion`, `browserVersion` |
+| `host` | host → daemon | those fields, plus `hostVersion` |
 | `mcp` | mcp → daemon | `clientInfo: { name, version }`, `clientVersion`, optional `session` (from `TABPILOT_SESSION`) |
 | `cli` | cli → daemon | same as `mcp`; `clientInfo.name` defaults to `"tabpilot-cli"`, optional `session` (from `--session`) |
 
 `browser` is a short id: `chrome`, `chrome-beta`, `chrome-canary`, `brave`, `edge`, `arc`, `chromium`, `vivaldi`, `dia`, `comet`, or another Chromium channel string. `profile` is a stable profile id, not a home-directory path.
+
+`browserId` is the extension profile's immutable identity, generated once as `br_profile_<uuid>` and persisted in that profile's `chrome.storage.local`. It is never derived from the alias, the browser channel or the OS user, so renaming, a service-worker restart and a reconnect all keep it. `browserAlias` is optional display metadata: 1–64 characters, starting with an ASCII letter or digit, then letters, digits, hyphens or underscores. A later `hello` without `browserAlias` means **clear the alias**. The host forwards both fields when it registers the profile with the daemon; it does not invent an identity while the extension is still loading storage.
 
 ```json
 {
@@ -82,9 +84,11 @@ First message on every connection. The host **terminates** the extension's nativ
     "role": "host",
     "browser": "chrome",
     "profile": "Default",
-    "extVersion": "0.1.0",
+    "browserId": "br_profile_3f1c0a2e-7b14-4d2a-9c01-0a6e2b9d4f10",
+    "browserAlias": "work",
+    "extVersion": "0.2.0",
     "browserVersion": "131.0.6778.0",
-    "hostVersion": "0.1.0"
+    "hostVersion": "0.2.0"
   }
 }
 ```
@@ -113,7 +117,7 @@ Success:
   "payload": {
     "ok": true,
     "protocolVersion": 1,
-    "peerVersion": "0.1.0",
+    "peerVersion": "0.2.0",
     "connId": "conn_91",
     "sessionId": "sess_a3f",
     "selectedBrowserId": "br_chrome_default"
@@ -137,7 +141,7 @@ Agent → daemon → host → extension. `fetch_handle` stops at the daemon (§7
 }
 ```
 
-`name` is one of §6 or `fetch_handle`. `args` is an object. The daemon routes to the session's selected browser. Calls for one tab are serialized (per-tab lock). Calls for different tabs may run in parallel. Input that needs OS focus is queued globally by the daemon.
+`name` is one of §6 or `fetch_handle`. `args` is an object. The daemon routes to the session's selected browser. An explicit CLI `--browser` also sets `expectedBrowserId`; if the resolved profile differs, the daemon fails the call instead of rerouting. Calls for one tab are serialized (per-tab lock). Calls for different tabs may run in parallel. Input that needs OS focus is queued globally by the daemon.
 
 ### 4.4 `tool_result`
 
@@ -242,7 +246,9 @@ The host pings the extension at least every **25s** so the MV3 service worker st
 - A **session** is one MCP connection or one CLI `--session` name. The daemon assigns `sessionId`. The label shown on the Chrome tab group comes from `clientInfo.name` plus a short suffix (for example `Codex · a3f`).
 - Tools only see tabs in that session's tab group. `tabs_context` is the list.
 - Omitting `tabId` means the session's active tab. No tab in the session → `TAB_NOT_IN_SESSION`.
-- Default browser is the last-focused connected host. `select_browser` pins `selectedBrowserId` for the session.
+- `list_browsers` returns every connected profile with its immutable `browserId` and optional `browserAlias`. `select_browser` (or the CLI `--browser`) accepts a `browserId` or an alias. An exact id wins; an alias matches case-insensitively, and a missing or duplicated alias fails with the connected candidates instead of guessing.
+- A session with a selected browser is **pinned**. If that profile disconnects, browser tools fail with `NO_BROWSER_CONNECTED`; they do not fall back to another profile. Only unpinned sessions fall back: first to the most recently registered connected profile, then to any remaining connected profile. Chromium focus events are not forwarded, so `focused` in `list_browsers` and the fallback both mean “most recently registered”, not “currently in front”.
+- A CLI `--browser` call also carries `expectedBrowserId` on the `tool_call`. If routing resolves to a different profile (for example after the session was repinned), the daemon fails the call instead of silently acting on the wrong browser.
 - When the MCP connection closes, the daemon emits `session_update` `collapsed`, keeps the group for 10 minutes, then `closed` unless the side panel pinned it.
 
 ## 6. Tools
@@ -276,11 +282,13 @@ The host pings the extension at least every **25s** so the MV3 service worker st
 | `resize_window` | `{ width, height, windowId? }` | `{ width, height }` |
 | `gif_record` | `{ action: "start"\|"stop"\|"export" }` | `{ recording, path? , handle? }` — frames on each action plus before/after. Export writes `~/Downloads/tabpilot/` |
 | `batch` | `{ calls: [{ name, args }] }` | `{ results: [result or error], stoppedAt? }` — same tools except `batch`. Stops at the first error; `stoppedAt` is that index. The outer `tool_result` is `ok: true` when the batch itself was accepted |
-| `list_browsers` | `{}` | `{ browsers: [{ browserId, browser, profile, focused, extVersion }] }` |
-| `select_browser` | `{ browserId }` | `{ browserId }` |
+| `list_browsers` | `{}` | `{ browsers: [{ browserId, browserAlias? , browser, profile, focused, extVersion }] }` |
+| `select_browser` | `{ browserId? , browserAlias? }` (one required) | `{ browserId, browserAlias? }` |
 | `dialog` | `{ action: "read"\|"accept"\|"dismiss", promptText? }` | `{ open, type? , message? }` — CDP `Page.handleJavaScriptDialog` |
 
 `ref` values are `ref_` plus a positive integer (`ref_1`), allocated by the content script, and are only meaningful for the tab that minted them.
+
+`select_browser` resolves an exact `browserId` first, then an exact case-insensitive `browserAlias`; if both are supplied, `browserId` wins. A missing alias or one shared by several connected profiles is `INVALID_ARGS` with the candidate ids in `error.details`; agents must choose the exact id rather than guessing. Once pinned, the session keeps that profile until reselected or disconnected.
 
 An unknown `name` or an args object that fails the schema is `INVALID_ARGS`. A tool that needs a browser and has no `selectedBrowserId` is `NO_BROWSER_CONNECTED`. A `tabId` outside the session group is `TAB_NOT_IN_SESSION`.
 

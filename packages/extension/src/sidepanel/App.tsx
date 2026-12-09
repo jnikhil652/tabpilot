@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 
 /**
  * Side panel IPC matches `src/background/index.ts`:
@@ -49,9 +49,17 @@ interface PendingApproval {
 interface PanelState {
   killSwitchActive: boolean;
   native: NativeStatus;
+  identity: BrowserIdentityState;
   sessions: SessionSummary[];
   pendingApprovals: PendingApproval[];
   attachedTabs: number[];
+}
+
+interface BrowserIdentityState {
+  loaded: boolean;
+  browserId?: string;
+  browserAlias?: string;
+  error?: string;
 }
 
 interface OriginRule {
@@ -74,6 +82,7 @@ interface ActivityEvent {
 const EMPTY_STATE: PanelState = {
   killSwitchActive: false,
   native: { connected: false, reconnectAttempt: 0, queued: 0 },
+  identity: { loaded: false },
   sessions: [],
   pendingApprovals: [],
   attachedTabs: [],
@@ -185,6 +194,23 @@ function normalizeOrigin(input: string): string | undefined {
   }
 }
 
+const ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Mirrors `BrowserAliasSchema`; an empty value means "clear the alias". */
+function validateAlias(input: string): string | undefined {
+  const trimmed = input.trim();
+  if (trimmed === '') {
+    return undefined;
+  }
+  if (trimmed.length > 64) {
+    return 'Use 64 characters or fewer.';
+  }
+  if (!ALIAS_PATTERN.test(trimmed)) {
+    return 'Start with a letter or digit; use letters, digits, hyphens or underscores.';
+  }
+  return undefined;
+}
+
 function parseApproval(value: unknown): PendingApproval | undefined {
   if (!isRecord(value) || asString(value['id']) === undefined) {
     return undefined;
@@ -225,6 +251,10 @@ function parseState(value: unknown): PanelState {
     return EMPTY_STATE;
   }
   const native = isRecord(value['native']) ? value['native'] : {};
+  const identityRaw = isRecord(value['identity']) ? value['identity'] : {};
+  const browserId = asString(identityRaw['browserId']);
+  const browserAlias = asString(identityRaw['browserAlias']);
+  const identityError = asString(identityRaw['error']);
   const sessions = Array.isArray(value['sessions'])
     ? value['sessions'].flatMap((entry) => {
         const session = parseSession(entry);
@@ -245,6 +275,12 @@ function parseState(value: unknown): PanelState {
       reconnectAttempt: asNumber(native['reconnectAttempt']) ?? 0,
       queued: asNumber(native['queued']) ?? 0,
       ...(lastError === undefined ? {} : { lastError }),
+    },
+    identity: {
+      loaded: asBoolean(identityRaw['loaded']) ?? false,
+      ...(browserId === undefined ? {} : { browserId }),
+      ...(browserAlias === undefined ? {} : { browserAlias }),
+      ...(identityError === undefined ? {} : { error: identityError }),
     },
     sessions,
     pendingApprovals,
@@ -314,6 +350,11 @@ export function App() {
   const [agentInput, setAgentInput] = useState('');
   const [evalOrigin, setEvalOrigin] = useState('');
   const [error, setError] = useState('');
+  const [aliasInput, setAliasInput] = useState('');
+  const [aliasFeedback, setAliasFeedback] = useState<
+    { kind: 'ok' | 'error'; message: string } | undefined
+  >(undefined);
+  const aliasEdited = useRef(false);
 
   const pushActivity = (event: Omit<ActivityEvent, 'id' | 'ts'> & { ts?: number }): void => {
     const { ts, ...rest } = event;
@@ -359,7 +400,8 @@ export function App() {
       }
       const type = asString(message['type']);
       if (type === 'tabpilot_state' && isRecord(message['payload'])) {
-        const active = asBoolean(message['payload']['killSwitchActive']);
+        const payload = message['payload'];
+        const active = asBoolean(payload['killSwitchActive']);
         if (active !== undefined) {
           setState((current) => ({ ...current, killSwitchActive: active }));
           pushActivity({
@@ -367,6 +409,18 @@ export function App() {
             tool: 'kill_switch',
             origin: '',
             status: active ? 'error' : 'ok',
+          });
+        }
+        if ('browserAlias' in payload) {
+          const alias = asString(payload['browserAlias']);
+          setState((current) => {
+            const nextIdentity = { ...current.identity, loaded: true };
+            if (alias === undefined) {
+              delete nextIdentity.browserAlias;
+            } else {
+              nextIdentity.browserAlias = alias;
+            }
+            return { ...current, identity: nextIdentity };
           });
         }
         return;
@@ -448,6 +502,13 @@ export function App() {
       void send({ type: 'panel_visible', visible: false });
     };
   }, []);
+
+  useEffect(() => {
+    if (!state.identity.loaded || aliasEdited.current) {
+      return;
+    }
+    setAliasInput(state.identity.browserAlias ?? '');
+  }, [state.identity.loaded, state.identity.browserAlias]);
 
   const fail = (response: unknown, fallback: string): boolean => {
     if (!isRecord(response) || response['ok'] !== true) {
@@ -616,6 +677,41 @@ export function App() {
     setError('');
   };
 
+  const saveAlias = async (event: Event): Promise<void> => {
+    event.preventDefault();
+    const trimmed = aliasInput.trim();
+    const validation = validateAlias(trimmed);
+    if (validation !== undefined) {
+      setAliasFeedback({ kind: 'error', message: validation });
+      return;
+    }
+    const response = await send({ type: 'update_browser_alias', alias: trimmed });
+    if (!isRecord(response) || response['ok'] !== true) {
+      const message = isRecord(response) ? asString(response['error']) : undefined;
+      setAliasFeedback({
+        kind: 'error',
+        message: message ?? 'Could not save the browser alias',
+      });
+      return;
+    }
+    const saved = asString(response['browserAlias']);
+    setAliasInput(saved ?? '');
+    aliasEdited.current = false;
+    setAliasFeedback({
+      kind: 'ok',
+      message: saved === undefined ? 'Alias cleared' : `Saved as ${saved}`,
+    });
+    setState((current) => {
+      const nextIdentity = { ...current.identity, loaded: true };
+      if (saved === undefined) {
+        delete nextIdentity.browserAlias;
+      } else {
+        nextIdentity.browserAlias = saved;
+      }
+      return { ...current, identity: nextIdentity };
+    });
+  };
+
   const evalOrigins = [...new Set([...Object.keys(evalJs), ...rules.map((rule) => rule.origin)])].toSorted();
   const connected = state.native.connected;
   const pillTitle = connected
@@ -758,6 +854,51 @@ export function App() {
 
       {tab === 'settings' ? (
         <section class="panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+          <p class="section-label">Browser alias</p>
+          <form class="form" onSubmit={(event) => { void saveAlias(event); }}>
+            <label>
+              Alias for this browser profile
+              <input
+                value={aliasInput}
+                placeholder="jnikhil652"
+                autoComplete="off"
+                maxLength={64}
+                aria-describedby="browser-alias-help"
+                onInput={(event) => {
+                  aliasEdited.current = true;
+                  setAliasInput(event.currentTarget.value);
+                  setAliasFeedback(undefined);
+                }}
+              />
+            </label>
+            <button type="submit" class="primary">Save alias</button>
+            <p class="meta" id="browser-alias-help">
+              Local to this browser profile. Agents select it with <code>--browser</code>.
+            </p>
+            <p class="meta">
+              {state.identity.browserAlias === undefined
+                ? 'No alias set.'
+                : `Current alias: ${state.identity.browserAlias}`}
+            </p>
+            {aliasFeedback === undefined ? null : (
+              <p
+                class={
+                  aliasFeedback.kind === 'ok'
+                    ? 'form-status form-status-ok'
+                    : 'form-status form-status-error'
+                }
+                role={aliasFeedback.kind === 'ok' ? 'status' : 'alert'}
+              >
+                {aliasFeedback.message}
+              </p>
+            )}
+            {state.identity.error === undefined ? null : (
+              <p class="form-status form-status-error" role="alert">
+                {state.identity.error}
+              </p>
+            )}
+          </form>
+
           <p class="note">
             <strong>Debugging infobar</strong>
             Chrome shows “TabPilot started debugging this browser” while the debugger is attached.

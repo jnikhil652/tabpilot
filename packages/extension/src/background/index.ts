@@ -8,17 +8,21 @@
  * - `ToolDispatcher` executes the call against CDP, tab groups and approvals
  * - `chrome.commands` — `toggle-sidepanel`, `stop-all-agents`
  * - `chrome.runtime.onMessage` — get state, resolve an approval, toggle the
- *   kill switch, pin a session, update settings
+ *   kill switch, pin a session, update settings, update the browser alias
  *
  * Every Chrome API access is guarded, so importing this module in Node/Vitest
  * is a no-op until `createBackgroundRuntime` is called explicitly.
  */
 
-import { TabPilotErrorCode } from '@tabpilot/protocol';
+import { BrowserAliasSchema, TabPilotErrorCode } from '@tabpilot/protocol';
 
 import { ApprovalManager, type ApprovalDecision } from './approvals.js';
 import { CdpManager } from './cdp.js';
 import { NativePortClient, type NativePortStatus } from './native-port.js';
+import {
+  BrowserIdentityStore,
+  type BrowserIdentitySnapshot,
+} from './profile.js';
 import { TabGroupManager, type SessionSummary } from './tab-groups.js';
 import { ToolDispatcher } from './tools.js';
 
@@ -31,6 +35,8 @@ export type KillSwitchReason = 'hotkey' | 'panel' | 'resume';
 export interface BackgroundState {
   killSwitchActive: boolean;
   native: NativePortStatus;
+  /** Immutable profile id and optional display alias, as last loaded/saved. */
+  identity: BrowserIdentitySnapshot;
   sessions: SessionSummary[];
   pendingApprovals: ReturnType<ApprovalManager['listPending']>;
   attachedTabs: number[];
@@ -168,6 +174,14 @@ export function createBackgroundRuntime(
   });
   const tools = new ToolDispatcher({ cdp, tabGroups, approvals, chromeApi, logger });
 
+  // Identity is loaded from the same `chrome.storage.local` that already scopes
+  // everything to this browser profile. It must resolve before the first
+  // native connection, so the very first `hello` carries the persisted id.
+  const identity = new BrowserIdentityStore({
+    storage: chromeLike.storage?.local,
+    logger,
+  });
+
   const broadcast = (message: Record<string, unknown>): void => {
     const sendMessage = chromeLike.runtime?.sendMessage;
     if (sendMessage === undefined) {
@@ -250,13 +264,17 @@ export function createBackgroundRuntime(
     }
   });
 
-  const getState = async (): Promise<BackgroundState> => ({
-    killSwitchActive: tools.killSwitchActive,
-    native: nativePort.status,
-    sessions: tabGroups.listSessions(),
-    pendingApprovals: approvals.listPending(),
-    attachedTabs: cdp.attachedTabIds(),
-  });
+  const getState = async (): Promise<BackgroundState> => {
+    await identity.load();
+    return {
+      killSwitchActive: tools.killSwitchActive,
+      native: nativePort.status,
+      identity: identity.snapshot(),
+      sessions: tabGroups.listSessions(),
+      pendingApprovals: approvals.listPending(),
+      attachedTabs: cdp.attachedTabIds(),
+    };
+  };
 
   const handlePanelMessage = (message: unknown): Promise<unknown> | undefined => {
     if (!isRecord(message)) {
@@ -327,6 +345,42 @@ export function createBackgroundRuntime(
           .catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
       }
 
+      case 'update_browser_alias': {
+        // An empty string, null or an omitted value clears the alias. Any later
+        // `hello` without `browserAlias` is treated as a clear by the host.
+        const rawAlias = message['alias'];
+        let alias: string | undefined;
+        if (typeof rawAlias === 'string') {
+          const trimmed = rawAlias.trim();
+          alias = trimmed === '' ? undefined : trimmed;
+        } else if (rawAlias !== undefined && rawAlias !== null) {
+          return Promise.resolve({ ok: false, error: 'alias must be a string' });
+        }
+        if (alias !== undefined) {
+          const parsed = BrowserAliasSchema.safeParse(alias);
+          if (!parsed.success) {
+            return Promise.resolve({
+              ok: false,
+              error:
+                parsed.error.issues[0]?.message ??
+                'browser alias must be 1–64 letters, digits, hyphens or underscores',
+            });
+          }
+          alias = parsed.data;
+        }
+        return identity
+          .setAlias(alias)
+          .then((saved) => {
+            nativePort.updateIdentity(saved);
+            broadcast({
+              type: 'tabpilot_state',
+              payload: { browserAlias: saved.browserAlias ?? null },
+            });
+            return { ok: true, browserAlias: saved.browserAlias ?? null };
+          })
+          .catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
+      }
+
       case 'panel_visible': {
         approvals.setPanelOpen(asBoolean(message['visible']) ?? true);
         return Promise.resolve({ ok: true });
@@ -366,8 +420,21 @@ export function createBackgroundRuntime(
         return;
       }
       started = true;
-      nativePort.connect();
-      nativePort.startKeepalive();
+
+      // Load the immutable profile id (and saved alias) before the first
+      // native connection. The host is never told a placeholder identity while
+      // `chrome.storage.local` is still resolving.
+      void (async (): Promise<void> => {
+        try {
+          const loaded = await identity.load();
+          nativePort.updateIdentity(loaded);
+        } catch (cause) {
+          logger(`cannot load the browser identity: ${messageOf(cause)}`);
+          return;
+        }
+        nativePort.connect();
+        nativePort.startKeepalive();
+      })();
 
       const local = chromeLike.storage?.local;
       if (local !== undefined) {

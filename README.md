@@ -91,6 +91,26 @@ tabpilot navigate https://example.com
 
 `tabpilot mcp` is only for sessions that were registered with `tabpilot install --mcp`.
 
+## Browser profiles and aliases
+
+Each installed extension profile gets a stable id (`br_profile_<uuid>`) the first time it starts. The id survives renames, service-worker restarts and native-port reconnects. It is independent of the optional display alias.
+
+Set an alias in the side panel: **Settings → Browser alias**, type a name such as `jnikhil652`, and choose **Save alias**. Aliases are local to that browser profile; clearing the field and saving removes the alias. Chromium channels use generic display labels (`Chrome`, `Brave`, `Edge`, …), so the alias is how you tell two profiles apart.
+
+`list_browsers` prints both values:
+
+```bash
+tabpilot list_browsers
+```
+
+`--browser` (and `select_browser`) accepts either the alias or the exact `browserId`. Alias matching is case-insensitive; an explicit `browserId` wins if both are supplied. If two connected profiles share an alias, TabPilot refuses to guess and asks for the exact `browserId`:
+
+```bash
+tabpilot tabs_context --session curmed-admin-jnikhil652 --agent codex --browser jnikhil652
+```
+
+That example is the shape for “Use `jnikhil652` to test the CurMed admin”. One named session per task/profile, such as `curmed-admin-jnikhil652`. A session pinned with `--browser` stays pinned: if that profile disconnects, its calls fail with `NO_BROWSER_CONNECTED` instead of silently rerouting to another profile. Only unpinned sessions fall back: first to the most recently registered connected profile, then to any remaining connected profile. The daemon does not track live Chrome window focus, so `focused` in `list_browsers` means “most recently registered”, not “currently in front”.
+
 ## Tools
 
 CLI subcommands are the primary tool names. MCP uses the same names when it is enabled. Call `tabs_context` first. Page-authored text comes back inside `<untrusted-page-content>` with `_meta.untrusted: true`. Screenshots and other bulky results return a handle; `fetch_handle` (or `tabpilot fetch <handle>`) reads the bytes from the daemon. Handles are session-scoped and expire after 10 minutes.
@@ -122,10 +142,12 @@ CLI subcommands are the primary tool names. MCP uses the same names when it is e
 | `resize_window` | Resize the browser window. |
 | `gif_record` | Start, stop, or export. Frames on each action plus before/after. Export writes `~/Downloads/tabpilot/`. |
 | `batch` | Run a list of the calls above in one round-trip. Stops at the first error. |
-| `list_browsers` | Connected browser profiles. |
-| `select_browser` | Pin this session to one profile. Default is the last-focused browser. |
+| `list_browsers` | Connected browser profiles with their stable `browserId` and optional `browserAlias`. |
+| `select_browser` | Pin this session to one profile by alias or exact `browserId`. An explicit `browserId` wins if both are given. Unpinned sessions use the most recently registered connected profile, then any connected profile. |
 | `dialog` | Read, accept, or dismiss a JavaScript dialog so `alert()` cannot wedge the session. |
 | `fetch_handle` | Daemon-local. Fetch a large result stored under a handle. Not sent to the extension. |
+
+Global CLI flags: `--session <name>`, `--agent <name>`, `--browser <alias|browserId>`, and `--json <object>`.
 
 `ref` values (`ref_1`, `ref_2`, …) are only meaningful in the tab that minted them.
 

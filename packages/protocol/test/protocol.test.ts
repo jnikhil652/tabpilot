@@ -4,6 +4,7 @@ import {
   ApprovalRequestMessageSchema,
   ApprovalResponseMessageSchema,
   BatchInputSchema,
+  BrowserAliasSchema,
   ClickInputSchema,
   DialogInputSchema,
   EventMessageSchema,
@@ -13,6 +14,7 @@ import {
   HelloAckMessageSchema,
   HelloMessageSchema,
   KeyInputSchema,
+  ListBrowsersOutputSchema,
   MAX_NATIVE_MESSAGE_BYTES,
   ManagedPolicySchema,
   NavigateInputSchema,
@@ -25,6 +27,7 @@ import {
   ScreenshotInputSchema,
   ScrollInputSchema,
   SelectBrowserInputSchema,
+  SelectBrowserOutputSchema,
   TabPilotErrorCode,
   TabPilotErrorSchema,
   TOOL_DESCRIPTIONS,
@@ -127,6 +130,20 @@ describe('wire messages', () => {
     expect(HelloMessageSchema.safeParse({ ...hello, pid: -1 }).success).toBe(false);
   });
 
+  it('carries an optional validated browser alias on hello', () => {
+    const parsed = HelloMessageSchema.safeParse({ ...hello, browserAlias: '  Work-Mac_2  ' });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.browserAlias).toBe('Work-Mac_2');
+    }
+    expect(HelloMessageSchema.safeParse({ ...hello, browserAlias: 'has space' }).success).toBe(
+      false,
+    );
+    expect(HelloMessageSchema.safeParse({ ...hello, browserAlias: '-starts-wrong' }).success).toBe(
+      false,
+    );
+  });
+
   it('accepts hello_ack with its optional session and group fields', () => {
     expect(
       HelloAckMessageSchema.safeParse({
@@ -165,6 +182,9 @@ describe('wire messages', () => {
       WireMessageSchema.safeParse({ ...call, args: { direction: 'sideways' } }).success,
     ).toBe(false);
     expect(ToolCallMessageSchema.safeParse({ ...call, timeoutMs: 0 }).success).toBe(false);
+    expect(
+      ToolCallMessageSchema.safeParse({ ...call, expectedBrowserId: 'br_profile_1' }).success,
+    ).toBe(true);
   });
 
   it('validates tool_result success and failure shapes', () => {
@@ -446,6 +466,55 @@ describe('tool schemas', () => {
 
     expect(FetchHandleInputSchema.safeParse({ handle: 'hdl_1' }).success).toBe(true);
     expect(FetchHandleInputSchema.safeParse({ handle: '' }).success).toBe(false);
+  });
+
+  it('validates browser aliases and browser selector schemas', () => {
+    expect(BrowserAliasSchema.parse('  Work-Mac_2  ')).toBe('Work-Mac_2');
+    expect(BrowserAliasSchema.safeParse('a').success).toBe(true);
+    expect(BrowserAliasSchema.safeParse('A'.repeat(64)).success).toBe(true);
+    expect(BrowserAliasSchema.safeParse('A'.repeat(65)).success).toBe(false);
+    expect(BrowserAliasSchema.safeParse('').success).toBe(false);
+    expect(BrowserAliasSchema.safeParse('   ').success).toBe(false);
+    expect(BrowserAliasSchema.safeParse(' has space').success).toBe(false);
+    expect(BrowserAliasSchema.safeParse('-leading-dash').success).toBe(false);
+    expect(BrowserAliasSchema.safeParse('_leading_underscore').success).toBe(false);
+    expect(BrowserAliasSchema.safeParse('work.mac').success).toBe(false);
+    expect(BrowserAliasSchema.safeParse('wörk').success).toBe(false);
+
+    expect(SelectBrowserInputSchema.safeParse({ browserId: 'br_profile_1' }).success).toBe(true);
+    expect(SelectBrowserInputSchema.safeParse({ browserAlias: 'Work' }).success).toBe(true);
+    expect(SelectBrowserInputSchema.safeParse({}).success).toBe(false);
+    expect(SelectBrowserInputSchema.safeParse({ browserId: '' }).success).toBe(false);
+    expect(SelectBrowserInputSchema.safeParse({ browserAlias: 'not valid' }).success).toBe(false);
+
+    expect(
+      ListBrowsersOutputSchema.safeParse({
+        browsers: [
+          {
+            browserId: 'br_profile_1',
+            browserAlias: 'Work',
+            browser: 'chrome',
+            profile: 'Default',
+            focused: true,
+            extVersion: '0.1.0',
+          },
+          {
+            browserId: 'br_profile_2',
+            browser: 'chrome',
+            profile: 'Default',
+            focused: false,
+            extVersion: '0.1.0',
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      SelectBrowserOutputSchema.safeParse({
+        browserId: 'br_profile_1',
+        browserAlias: 'Work',
+      }).success,
+    ).toBe(true);
   });
 
   it('validates managed policy shape', () => {

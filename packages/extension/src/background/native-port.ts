@@ -34,12 +34,23 @@ export interface NativePortStatus {
   lastError?: string;
 }
 
+export interface NativeRegistrationIdentity {
+  /** Immutable, persisted `br_profile_<uuid>` for this extension profile. */
+  browserId: string;
+  /** Optional display alias; omit to clear it. */
+  browserAlias?: string;
+}
+
 export interface NativePortOptions {
   hostName?: string;
   browser?: string;
   profile?: string;
   extVersion?: string;
   browserVersion?: string;
+  /** Stable profile identity, when the caller already loaded it. */
+  browserId?: string;
+  /** Optional display alias, when the caller already loaded it. */
+  browserAlias?: string;
   /** Injected `chrome` namespace. Resolved from the global when omitted. */
   chromeApi?: unknown;
   /** Backoff schedule. Default `[1000, 2000, 5000, 10000]`. */
@@ -107,7 +118,14 @@ function newMessageId(): string {
 export class NativePortClient {
   readonly #chrome: ChromeLike;
   readonly #hostName: string;
-  readonly #registration: { browser: string; profile: string; extVersion: string; browserVersion?: string };
+  readonly #registration: {
+    browser: string;
+    profile: string;
+    extVersion: string;
+    browserVersion?: string;
+    browserId?: string;
+    browserAlias?: string;
+  };
   readonly #reconnectDelays: readonly number[];
   readonly #now: () => number;
   readonly #logger: (message: string) => void;
@@ -131,8 +149,10 @@ export class NativePortClient {
     this.#registration = {
       browser: options.browser ?? 'chrome',
       profile: options.profile ?? 'Default',
-      extVersion: options.extVersion ?? manifestVersion ?? '0.1.0',
+      extVersion: options.extVersion ?? manifestVersion ?? '0.2.0',
       ...(options.browserVersion === undefined ? {} : { browserVersion: options.browserVersion }),
+      ...(options.browserId === undefined ? {} : { browserId: options.browserId }),
+      ...(options.browserAlias === undefined ? {} : { browserAlias: options.browserAlias }),
     };
     const delays =
       options.reconnectDelaysMs === undefined || options.reconnectDelaysMs.length === 0
@@ -155,6 +175,38 @@ export class NativePortClient {
       queued: this.#queue.length,
       ...(this.#lastError === undefined ? {} : { lastError: this.#lastError }),
     };
+  }
+
+  /** The identity sent in `hello`, once the caller has loaded it. */
+  get identity(): NativeRegistrationIdentity | undefined {
+    if (this.#registration.browserId === undefined) {
+      return undefined;
+    }
+    return {
+      browserId: this.#registration.browserId,
+      ...(this.#registration.browserAlias === undefined
+        ? {}
+        : { browserAlias: this.#registration.browserAlias }),
+    };
+  }
+
+  /**
+   * Update the registration identity and re-send `hello` on the current
+   * connection. A later `hello` without `browserAlias` means "clear it" (see
+   * the host bridge), so renaming and clearing never need a reconnect.
+   */
+  updateIdentity(identity: NativeRegistrationIdentity): void {
+    const aliasChanged = this.#registration.browserAlias !== identity.browserAlias;
+    const idChanged = this.#registration.browserId !== identity.browserId;
+    this.#registration.browserId = identity.browserId;
+    if (identity.browserAlias === undefined) {
+      delete this.#registration.browserAlias;
+    } else {
+      this.#registration.browserAlias = identity.browserAlias;
+    }
+    if ((aliasChanged || idChanged) && this.#port !== undefined) {
+      this.#sendHello();
+    }
   }
 
   onToolCall(handler: ToolCallHandler): void {
@@ -333,6 +385,12 @@ export class NativePortClient {
     };
     if (this.#registration.browserVersion !== undefined) {
       hello['browserVersion'] = this.#registration.browserVersion;
+    }
+    if (this.#registration.browserId !== undefined) {
+      hello['browserId'] = this.#registration.browserId;
+    }
+    if (this.#registration.browserAlias !== undefined) {
+      hello['browserAlias'] = this.#registration.browserAlias;
     }
     this.send(hello);
   }

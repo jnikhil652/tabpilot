@@ -227,6 +227,11 @@ button {
   font-size: 12px;
 }
 
+.meta code {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
 .banner .meta {
   color: inherit;
   opacity: 0.85;
@@ -487,6 +492,19 @@ select {
   margin: 0 12px;
   color: var(--error);
   font-size: 12px;
+}
+
+.form-status {
+  margin: 0;
+  font-size: 12px;
+}
+
+.form-status-ok {
+  color: var(--ok);
+}
+
+.form-status-error {
+  color: var(--error);
 }
 
 .section-label {

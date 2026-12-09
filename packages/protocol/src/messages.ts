@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 import { TabPilotErrorSchema } from './errors.js';
-import { TOOL_INPUT_SCHEMAS, ToolNameSchema } from './tools.js';
+import { BrowserAliasSchema, TOOL_INPUT_SCHEMAS, ToolNameSchema } from './tools.js';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -13,6 +13,7 @@ export const HelloMessageSchema = z.object({
   profile: z.string().optional(),
   extVersion: z.string().optional(),
   browserId: z.string().optional(),
+  browserAlias: BrowserAliasSchema.optional(),
   agentName: z.string().optional(),
   sessionName: z.string().optional(),
   pid: z.number().int().nonnegative().optional(),
@@ -39,6 +40,8 @@ const ToolCallMessageBaseSchema = z.object({
   sessionId: z.string().min(1),
   agentName: z.string().optional(),
   browserId: z.string().optional(),
+  /** The client expects this exact browser; fail instead of silently rerouting. */
+  expectedBrowserId: z.string().optional(),
   tool: ToolNameSchema,
   args: z.record(z.string(), z.unknown()),
   timeoutMs: z.number().int().positive().optional(),

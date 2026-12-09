@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TabPilot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browser control for every coding agent: tabs, clicks, typing, screenshots, console and network, scoped to per-agent tab groups.",
   "minimum_chrome_version": "116",
   "icons": {

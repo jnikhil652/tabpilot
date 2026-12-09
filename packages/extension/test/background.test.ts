@@ -20,6 +20,14 @@ import {
   MAX_RESPONSE_BODY_BYTES,
 } from '../src/background/cdp';
 import { NEXT_STEPS } from '../src/background/errors';
+import { createBackgroundRuntime, type BackgroundState } from '../src/background/index';
+import { NativePortClient } from '../src/background/native-port';
+import {
+  BROWSER_ALIAS_STORAGE_KEY,
+  BROWSER_ID_STORAGE_KEY,
+  BrowserIdentityError,
+  BrowserIdentityStore,
+} from '../src/background/profile';
 import { TabGroupManager } from '../src/background/tab-groups';
 import { ToolDispatcher } from '../src/background/tools';
 
@@ -217,6 +225,116 @@ async function waitForPending(manager: ApprovalManager) {
     await Promise.resolve();
   }
   throw new Error('expected a pending approval');
+}
+
+function createIdentityStorage(initial: Record<string, unknown> = {}) {
+  const data: Record<string, unknown> = { ...initial };
+  const events: string[] = [];
+  const writes: Array<Record<string, unknown>> = [];
+  return {
+    data,
+    events,
+    writes,
+    async get(keys?: string | string[] | null): Promise<Record<string, unknown>> {
+      events.push('get');
+      if (keys === undefined || keys === null) {
+        return { ...data };
+      }
+      const names = typeof keys === 'string' ? [keys] : keys;
+      const result: Record<string, unknown> = {};
+      for (const name of names) {
+        if (name in data) {
+          result[name] = data[name];
+        }
+      }
+      return result;
+    },
+    async set(items: Record<string, unknown>): Promise<void> {
+      events.push('set');
+      writes.push({ ...items });
+      Object.assign(data, items);
+    },
+    async remove(keys: string | string[]): Promise<void> {
+      events.push('remove');
+      for (const key of typeof keys === 'string' ? [keys] : keys) {
+        delete data[key];
+      }
+    },
+  };
+}
+
+type IdentityStorage = ReturnType<typeof createIdentityStorage>;
+
+interface FakeNativePort {
+  messages: unknown[];
+  postMessage(message: unknown): void;
+  disconnect(): void;
+  onMessage: { addListener(listener: (message: unknown) => void): void };
+  onDisconnect: { addListener(listener: (port: FakeNativePort) => void): void };
+}
+
+function createNativeChrome(storage: IdentityStorage, events: string[] = []) {
+  const ports: FakeNativePort[] = [];
+  const chromeApi = {
+    storage: { local: storage },
+    runtime: {
+      getManifest: () => ({ version: '0.2.0' }),
+      connectNative(_name: string): FakeNativePort {
+        events.push('connect');
+        const port: FakeNativePort = {
+          messages: [],
+          postMessage(message: unknown): void {
+            port.messages.push(message);
+          },
+          disconnect(): void {},
+          onMessage: {
+            addListener(_listener: (message: unknown) => void): void {},
+          },
+          onDisconnect: {
+            addListener(_listener: (port: FakeNativePort) => void): void {},
+          },
+        };
+        ports.push(port);
+        return port;
+      },
+      async sendMessage(_message: unknown): Promise<unknown> {
+        return undefined;
+      },
+    },
+  };
+  return { chromeApi, ports, events };
+}
+
+function isHello(message: unknown): message is Record<string, unknown> {
+  return (
+    typeof message === 'object' &&
+    message !== null &&
+    (message as Record<string, unknown>)['type'] === 'hello'
+  );
+}
+
+function hellosOf(port: FakeNativePort | undefined): Array<Record<string, unknown>> {
+  return (port?.messages ?? []).filter(isHello);
+}
+
+async function waitFor(check: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (check()) {
+      return;
+    }
+    // oxlint-disable-next-line no-await-in-loop -- drain storage/port microtasks
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error('timed out waiting for the expected state');
+}
+
+async function waitForHello(ports: FakeNativePort[]): Promise<Record<string, unknown>> {
+  await waitFor(() => hellosOf(ports[0]).length > 0);
+  const hello = hellosOf(ports[0]).at(-1);
+  if (hello === undefined) {
+    throw new Error('expected a native hello');
+  }
+  return hello;
 }
 
 describe('computeScreenshotScale', () => {
@@ -839,5 +957,242 @@ describe('ToolDispatcher', () => {
     });
     expect(detachAll).toHaveBeenCalledTimes(2);
     cdp.dispose();
+  });
+});
+
+describe('BrowserIdentityStore', () => {
+  it('persists one random br_profile id across restarts, renames and clears', async () => {
+    const storage = createIdentityStorage();
+    const first = new BrowserIdentityStore({ storage });
+    const loaded = await first.load();
+    expect(loaded.browserId).toMatch(/^br_profile_[0-9a-f-]{36}$/i);
+    expect(storage.data[BROWSER_ID_STORAGE_KEY]).toBe(loaded.browserId);
+
+    const renamed = await first.setAlias('  jnikhil652 ');
+    expect(renamed).toEqual({
+      browserId: loaded.browserId,
+      browserAlias: 'jnikhil652',
+    });
+    expect(storage.data[BROWSER_ALIAS_STORAGE_KEY]).toBe('jnikhil652');
+
+    const restarted = new BrowserIdentityStore({ storage });
+    expect(await restarted.load()).toEqual({
+      browserId: loaded.browserId,
+      browserAlias: 'jnikhil652',
+    });
+
+    const cleared = await restarted.setAlias('');
+    expect(cleared).toEqual({ browserId: loaded.browserId });
+    expect(storage.data[BROWSER_ALIAS_STORAGE_KEY]).toBeUndefined();
+
+    const again = new BrowserIdentityStore({ storage });
+    expect(await again.load()).toEqual({ browserId: loaded.browserId });
+  });
+
+  it('serializes concurrent loads and writes onto the same id', async () => {
+    const storage = createIdentityStorage();
+    const store = new BrowserIdentityStore({ storage });
+    const [loaded, renamed, secondRead] = await Promise.all([
+      store.load(),
+      store.setAlias('alpha'),
+      store.load(),
+    ]);
+
+    expect(new Set([loaded.browserId, renamed.browserId, secondRead.browserId]).size).toBe(1);
+    expect(renamed.browserAlias).toBe('alpha');
+    expect(storage.writes.filter((entry) => BROWSER_ID_STORAGE_KEY in entry)).toHaveLength(1);
+  });
+
+  it('rejects an invalid alias without losing the saved one', async () => {
+    const storage = createIdentityStorage();
+    const store = new BrowserIdentityStore({ storage });
+    await store.setAlias('jnikhil652');
+
+    await expect(store.setAlias('bad alias!')).rejects.toBeInstanceOf(BrowserIdentityError);
+    expect(store.snapshot()).toMatchObject({ browserAlias: 'jnikhil652' });
+    expect(storage.data[BROWSER_ALIAS_STORAGE_KEY]).toBe('jnikhil652');
+  });
+
+  it('reports a storage read failure but still yields a usable random id', async () => {
+    const storage = createIdentityStorage();
+    storage.get = async (): Promise<Record<string, unknown>> => {
+      throw new Error('storage unavailable');
+    };
+    const store = new BrowserIdentityStore({ storage, logger: () => undefined });
+    const loaded = await store.load();
+    expect(loaded.browserId).toMatch(/^br_profile_/);
+    expect(store.snapshot()).toMatchObject({
+      loaded: true,
+      browserId: loaded.browserId,
+    });
+    expect(store.snapshot().error).toContain('cannot read the browser profile identity');
+  });
+});
+
+describe('NativePortClient registration', () => {
+  it('sends the id and alias in hello, then refreshes on rename and clear', async () => {
+    const storage = createIdentityStorage();
+    const { chromeApi, ports } = createNativeChrome(storage);
+    const browserId = 'br_profile_3f1c0a2e-7b14-4d2a-9c01-0a6e2b9d4f10';
+    const client = new NativePortClient({
+      chromeApi,
+      browserId,
+      browserAlias: 'jnikhil652',
+      extVersion: '0.2.0',
+      reconnectDelaysMs: [100_000],
+    });
+
+    client.connect();
+    const first = await waitForHello(ports);
+    expect(first).toMatchObject({ type: 'hello', browserId, browserAlias: 'jnikhil652' });
+    expect(first).toMatchObject({ extVersion: '0.2.0' });
+
+    // A reconnect (native port closed, service worker woke again) reuses the
+    // already loaded identity instead of generating a new one.
+    client.disconnectPort();
+    client.connect();
+    expect(hellosOf(ports[1]).at(-1)).toMatchObject({
+      type: 'hello',
+      browserId,
+      browserAlias: 'jnikhil652',
+    });
+
+    client.updateIdentity({ browserId, browserAlias: 'curmed-admin' });
+    expect(hellosOf(ports[1]).at(-1)).toMatchObject({
+      type: 'hello',
+      browserId,
+      browserAlias: 'curmed-admin',
+    });
+
+    client.updateIdentity({ browserId });
+    const cleared = hellosOf(ports[1]).at(-1);
+    expect(cleared).toMatchObject({ type: 'hello', browserId });
+    expect(cleared).not.toHaveProperty('browserAlias');
+    client.disconnect();
+  });
+});
+
+describe('background browser identity', () => {
+  it('loads storage before connecting and never sends a placeholder hello', async () => {
+    const storage = createIdentityStorage();
+    const originalGet = storage.get.bind(storage);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    storage.get = async (keys?: string | string[] | null): Promise<Record<string, unknown>> => {
+      await gate;
+      return originalGet(keys);
+    };
+
+    const events: string[] = [];
+    const { chromeApi, ports } = createNativeChrome(storage, events);
+    const runtime = createBackgroundRuntime({ chromeApi, logger: () => undefined });
+    runtime.start();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(events).not.toContain('connect');
+
+    release();
+    const hello = await waitForHello(ports);
+    expect(String(hello['browserId'])).toMatch(/^br_profile_/);
+    expect(events.indexOf('get')).toBeLessThan(events.indexOf('connect'));
+    runtime.dispose();
+  });
+
+  it('keeps the id through a restart and refreshes registration on save and clear', async () => {
+    const storage = createIdentityStorage();
+    const first = createNativeChrome(storage);
+    const runtime = createBackgroundRuntime({ chromeApi: first.chromeApi, logger: () => undefined });
+    runtime.start();
+    const firstHello = await waitForHello(first.ports);
+    const browserId = firstHello['browserId'];
+    expect(typeof browserId).toBe('string');
+
+    const saved = await runtime.handlePanelMessage({
+      type: 'update_browser_alias',
+      alias: 'jnikhil652',
+    });
+    expect(saved).toMatchObject({ ok: true, browserAlias: 'jnikhil652' });
+    expect(hellosOf(first.ports[0]).at(-1)).toMatchObject({
+      type: 'hello',
+      browserId,
+      browserAlias: 'jnikhil652',
+    });
+    expect(storage.data[BROWSER_ALIAS_STORAGE_KEY]).toBe('jnikhil652');
+    runtime.dispose();
+
+    const second = createNativeChrome(storage);
+    const restarted = createBackgroundRuntime({
+      chromeApi: second.chromeApi,
+      logger: () => undefined,
+    });
+    restarted.start();
+    expect(await waitForHello(second.ports)).toMatchObject({
+      type: 'hello',
+      browserId,
+      browserAlias: 'jnikhil652',
+    });
+
+    const cleared = await restarted.handlePanelMessage({
+      type: 'update_browser_alias',
+      alias: '',
+    });
+    expect(cleared).toMatchObject({ ok: true, browserAlias: null });
+    const clearedHello = hellosOf(second.ports[0]).at(-1);
+    expect(clearedHello).toMatchObject({ type: 'hello', browserId });
+    expect(clearedHello).not.toHaveProperty('browserAlias');
+    expect(storage.data[BROWSER_ALIAS_STORAGE_KEY]).toBeUndefined();
+
+    // A registration without an alias is also a clear, not "keep the old one".
+    await restarted.handlePanelMessage({
+      type: 'update_browser_alias',
+      alias: 'temporary',
+    });
+    expect(hellosOf(second.ports[0]).at(-1)).toMatchObject({
+      type: 'hello',
+      browserId,
+      browserAlias: 'temporary',
+    });
+    const missingAlias = await restarted.handlePanelMessage({ type: 'update_browser_alias' });
+    expect(missingAlias).toMatchObject({ ok: true, browserAlias: null });
+    expect(hellosOf(second.ports[0]).at(-1)).not.toHaveProperty('browserAlias');
+
+    const invalid = await restarted.handlePanelMessage({
+      type: 'update_browser_alias',
+      alias: 'not an alias',
+    });
+    expect(invalid).toMatchObject({ ok: false });
+
+    const state = await restarted.getState();
+    expect(state.identity).toMatchObject({ loaded: true, browserId });
+    restarted.dispose();
+  });
+
+  it('reports an alias storage failure through the panel result and state', async () => {
+    const storage = createIdentityStorage();
+    const baseSet = storage.set.bind(storage);
+    storage.set = async (items: Record<string, unknown>): Promise<void> => {
+      if (BROWSER_ALIAS_STORAGE_KEY in items) {
+        throw new Error('quota exceeded');
+      }
+      return baseSet(items);
+    };
+
+    const { chromeApi, ports } = createNativeChrome(storage);
+    const runtime = createBackgroundRuntime({ chromeApi, logger: () => undefined });
+    runtime.start();
+    await waitForHello(ports);
+
+    const response = await runtime.handlePanelMessage({
+      type: 'update_browser_alias',
+      alias: 'jnikhil652',
+    });
+    expect(response).toMatchObject({ ok: false });
+    expect(JSON.stringify(response)).toContain('cannot save the browser alias');
+
+    const state: BackgroundState = await runtime.getState();
+    expect(state.identity.error).toContain('cannot save the browser alias');
+    runtime.dispose();
   });
 });

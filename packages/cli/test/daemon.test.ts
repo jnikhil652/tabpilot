@@ -217,6 +217,47 @@ class MockHost {
     return host;
   }
 
+  /** Create without waiting for registration (for `awaitExtensionIdentity`). */
+  static createDeferred(socketPath: string, options: HostBridgeOptions = {}): MockHost {
+    return new MockHost(socketPath, options);
+  }
+
+  /** Send the extension's registration hello through the real native framing. */
+  sendHello(identity: Wire = {}): string {
+    const id = `hello-${randomUUID()}`;
+    this.send({
+      v: 1,
+      id,
+      type: 'hello',
+      role: 'host',
+      protocolVersion: 1,
+      browser: 'chrome',
+      profile: 'Default',
+      extVersion: '0.1.0',
+      ...identity,
+    });
+    return id;
+  }
+
+  helloAckCount(): number {
+    return this.inbox.messages.filter((message) => message.type === 'hello_ack').length;
+  }
+
+  /** Wait for the next hello_ack after `previousCount` (repeated hellos). */
+  async awaitNextHelloAck(previousCount: number): Promise<Wire> {
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      const acks = this.inbox.messages.filter((message) => message.type === 'hello_ack');
+      if (acks.length > previousCount) {
+        return acks[acks.length - 1] as Wire;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('timed out waiting for a hello_ack');
+      }
+      await delay(10);
+    }
+  }
+
   get connected(): boolean {
     return this.bridge.connected;
   }
@@ -272,6 +313,35 @@ async function openHost(options: HostBridgeOptions = {}): Promise<MockHost> {
   const host = await MockHost.create(getSocketPath(), options);
   hosts.push(host);
   return host;
+}
+
+/** Open a host that only registers after its extension identity hello arrives. */
+function openHostDeferred(options: HostBridgeOptions = {}): MockHost {
+  const host = MockHost.createDeferred(getSocketPath(), options);
+  hosts.push(host);
+  return host;
+}
+
+function stableBrowserId(): string {
+  return `br_profile_${randomUUID()}`;
+}
+
+function browsersOf(message: Wire): Wire[] {
+  const browsers = toolResultOf(message)['browsers'];
+  return Array.isArray(browsers) ? browsers.filter(isWire) : [];
+}
+
+function candidateIdsOf(message: Wire): string[] {
+  const error = isWire(message['error']) ? message['error'] : {};
+  const details = isWire(error['details']) ? error['details'] : {};
+  const candidates = Array.isArray(details['candidates'])
+    ? details['candidates'].filter(isWire)
+    : Array.isArray(details['available'])
+      ? details['available'].filter(isWire)
+      : [];
+  return candidates
+    .map((candidate) => candidate['browserId'])
+    .filter((id): id is string => typeof id === 'string');
 }
 
 function toolResultOf(message: Wire): Wire {
@@ -415,6 +485,360 @@ describe('browser registry', () => {
     const result = await client.call(sessionId, 'navigate', { url: 'https://example.com' });
     expect(result['ok']).toBe(false);
     expect(errorCodeOf(result)).toBe('NO_BROWSER_CONNECTED');
+  });
+});
+
+describe('browser aliases and stable profile ids', () => {
+  it('waits for extension identity and keeps identically-labelled profiles separate', async () => {
+    await startTestDaemon();
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    const first = openHostDeferred({
+      awaitExtensionIdentity: true,
+      browser: 'chrome',
+      profile: 'Default',
+      extVersion: '0.1.0',
+    });
+    const second = openHostDeferred({
+      awaitExtensionIdentity: true,
+      browser: 'chrome',
+      profile: 'Default',
+      extVersion: '0.1.0',
+    });
+
+    // No placeholder chrome/Default registration before extension identity.
+    await delay(80);
+    expect(browsersOf(await client.call(sessionId, 'list_browsers', {}))).toHaveLength(0);
+
+    const firstAcks = first.helloAckCount();
+    const secondAcks = second.helloAckCount();
+    first.sendHello({ browserId: firstId, browserAlias: 'Work' });
+    second.sendHello({ browserId: secondId, browserAlias: 'Personal' });
+    await Promise.all([
+      first.awaitNextHelloAck(firstAcks),
+      second.awaitNextHelloAck(secondAcks),
+    ]);
+
+    const browsers = browsersOf(await client.call(sessionId, 'list_browsers', {}));
+    expect(browsers.map((browser) => browser['browserId'])).toEqual([firstId, secondId]);
+    expect(browsers.map((browser) => browser['browserAlias'])).toEqual([
+      'Work',
+      'Personal',
+    ]);
+    expect(
+      browsers.every(
+        (browser) => browser['browser'] === 'chrome' && browser['profile'] === 'Default',
+      ),
+    ).toBe(true);
+  });
+
+  it('selects by exact id or case-insensitive alias', async () => {
+    await startTestDaemon();
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    const first = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: firstId,
+      browserAlias: 'Work',
+    });
+    const second = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: secondId,
+      browserAlias: 'Personal',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+
+    const byAlias = toolResultOf(
+      await client.call(sessionId, 'select_browser', { browserId: 'wOrK' }),
+    );
+    expect(byAlias['browserId']).toBe(firstId);
+    expect(byAlias['browserAlias']).toBe('Work');
+
+    const firstCall = client.startCall(sessionId, 'navigate', { url: 'https://example.com' });
+    const firstForwarded = await first.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === firstCall,
+    );
+    expect(second.hasToolCall(firstCall)).toBe(false);
+    first.respond(firstForwarded, {
+      tabId: 1,
+      url: 'https://example.com/',
+      title: 'Example',
+    });
+    expect((await client.result(firstCall))['ok']).toBe(true);
+
+    const byId = toolResultOf(
+      await client.call(sessionId, 'select_browser', { browserId: secondId }),
+    );
+    expect(byId['browserId']).toBe(secondId);
+    expect(byId['browserAlias']).toBe('Personal');
+
+    const secondCall = client.startCall(sessionId, 'navigate', {
+      url: 'https://example.org',
+    });
+    const secondForwarded = await second.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === secondCall,
+    );
+    expect(first.hasToolCall(secondCall)).toBe(false);
+    second.respond(secondForwarded, {
+      tabId: 2,
+      url: 'https://example.org/',
+      title: 'Example',
+    });
+    expect((await client.result(secondCall))['ok']).toBe(true);
+  });
+
+  it('rejects a missing or duplicate alias with actionable candidates', async () => {
+    await startTestDaemon();
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: firstId,
+      browserAlias: 'Work',
+    });
+    await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: secondId,
+      browserAlias: 'work',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+
+    const duplicate = await client.call(sessionId, 'select_browser', {
+      browserId: 'WORK',
+    });
+    expect(errorCodeOf(duplicate)).toBe('INVALID_ARGS');
+    expect(String((duplicate['error'] as Wire)['nextStep'])).toContain('list_browsers');
+    expect(candidateIdsOf(duplicate).sort()).toEqual([firstId, secondId].sort());
+
+    // An exact immutable id still wins even when aliases collide.
+    const exact = toolResultOf(
+      await client.call(sessionId, 'select_browser', { browserId: firstId }),
+    );
+    expect(exact['browserId']).toBe(firstId);
+
+    const missing = await client.call(sessionId, 'select_browser', {
+      browserAlias: 'Ghost',
+    });
+    expect(errorCodeOf(missing)).toBe('INVALID_ARGS');
+    expect(String((missing['error'] as Wire)['nextStep'])).toContain('list_browsers');
+    expect(candidateIdsOf(missing).sort()).toEqual([firstId, secondId].sort());
+  });
+
+  it('renames and clears an alias without changing focus or leaving stale entries', async () => {
+    await startTestDaemon();
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    const first = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: firstId,
+      browserAlias: 'Work',
+    });
+    await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: secondId,
+      browserAlias: 'Personal',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+
+    const beforeRename = first.helloAckCount();
+    first.sendHello({ browserId: firstId, browserAlias: 'Renamed' });
+    await first.awaitNextHelloAck(beforeRename);
+    let browsers = browsersOf(await client.call(sessionId, 'list_browsers', {}));
+    expect(browsers.find((browser) => browser['browserId'] === firstId)?.['browserAlias']).toBe(
+      'Renamed',
+    );
+    expect(
+      browsers.find((browser) => browser['focused'] === true)?.['browserId'],
+    ).toBe(secondId);
+
+    // Omitting the alias on a later hello clears it.
+    const beforeClear = first.helloAckCount();
+    first.sendHello({ browserId: firstId });
+    await first.awaitNextHelloAck(beforeClear);
+    browsers = browsersOf(await client.call(sessionId, 'list_browsers', {}));
+    expect(browsers.find((browser) => browser['browserId'] === firstId)).not.toHaveProperty(
+      'browserAlias',
+    );
+    expect(
+      browsers.find((browser) => browser['focused'] === true)?.['browserId'],
+    ).toBe(secondId);
+
+    // A changed identity on the same connection must not leave the old entry.
+    const changedId = stableBrowserId();
+    const beforeChange = first.helloAckCount();
+    first.sendHello({ browserId: changedId, browserAlias: 'New' });
+    await first.awaitNextHelloAck(beforeChange);
+    browsers = browsersOf(await client.call(sessionId, 'list_browsers', {}));
+    expect(browsers).toHaveLength(2);
+    const ids = browsers.map((browser) => browser['browserId']);
+    expect(ids).toContain(changedId);
+    expect(ids).toContain(secondId);
+    expect(ids).not.toContain(firstId);
+  });
+
+  it('fails a disconnected pinned profile instead of falling back, then recovers by id', async () => {
+    const daemon = await startTestDaemon();
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    const first = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: firstId,
+      browserAlias: 'Work',
+    });
+    const second = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: secondId,
+      browserAlias: 'Personal',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+
+    await client.call(sessionId, 'select_browser', { browserId: 'Work' });
+    first.close();
+    await waitFor(
+      () => daemon.sessions.listBrowsers().length === 1,
+      'the disconnected profile to leave the registry',
+    );
+
+    const orphaned = await client.call(sessionId, 'navigate', {
+      url: 'https://example.com',
+    });
+    expect(errorCodeOf(orphaned)).toBe('NO_BROWSER_CONNECTED');
+    expect(second.toolCalls()).toHaveLength(0);
+
+    // Explicit reselection may move the session to another profile.
+    await client.call(sessionId, 'select_browser', { browserId: 'Personal' });
+    const reselected = client.startCall(sessionId, 'navigate', {
+      url: 'https://example.com',
+    });
+    const secondForwarded = await second.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === reselected,
+    );
+    second.respond(secondForwarded, {
+      tabId: 1,
+      url: 'https://example.com/',
+      title: 'Example',
+    });
+    expect((await client.result(reselected))['ok']).toBe(true);
+
+    // The same immutable id reconnecting recovers the original pin.
+    const reconnected = openHostDeferred({
+      awaitExtensionIdentity: true,
+      browser: 'chrome',
+      profile: 'Default',
+    });
+    const beforeReconnect = reconnected.helloAckCount();
+    reconnected.sendHello({ browserId: firstId, browserAlias: 'Work' });
+    await reconnected.awaitNextHelloAck(beforeReconnect);
+    const recovered = await client.call(sessionId, 'select_browser', {
+      browserId: 'Work',
+    });
+    expect(toolResultOf(recovered)['browserId']).toBe(firstId);
+
+    const recoveredCall = client.startCall(sessionId, 'navigate', {
+      url: 'https://example.com',
+    });
+    const recoveredForwarded = await reconnected.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === recoveredCall,
+    );
+    expect(second.hasToolCall(recoveredCall)).toBe(false);
+    reconnected.respond(recoveredForwarded, {
+      tabId: 1,
+      url: 'https://example.com/',
+      title: 'Example',
+    });
+    expect((await client.result(recoveredCall))['ok']).toBe(true);
+  });
+
+  it('re-registers the known identity after the daemon restarts', async () => {
+    const firstDaemon = await startTestDaemon();
+    const browserId = stableBrowserId();
+    const host = openHostDeferred({
+      awaitExtensionIdentity: true,
+      browser: 'chrome',
+      profile: 'Default',
+    });
+    const beforeHello = host.helloAckCount();
+    host.sendHello({ browserId, browserAlias: 'Work' });
+    await host.awaitNextHelloAck(beforeHello);
+
+    const beforeRestart = host.helloAckCount();
+    await firstDaemon.stop();
+    await startTestDaemon();
+    await host.awaitNextHelloAck(beforeRestart);
+
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+    const browsers = browsersOf(await client.call(sessionId, 'list_browsers', {}));
+    expect(browsers).toHaveLength(1);
+    expect(browsers[0]?.['browserId']).toBe(browserId);
+    expect(browsers[0]?.['browserAlias']).toBe('Work');
+  });
+
+  it('guards an explicit selection against a concurrent repin of the same session', async () => {
+    await startTestDaemon();
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    const first = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: firstId,
+      browserAlias: 'Work',
+    });
+    await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: secondId,
+      browserAlias: 'Personal',
+    });
+
+    const owner = new DaemonClient({
+      socketPath: getSocketPath(),
+      agentName: 'cursor',
+      sessionName: 'shared',
+      autoStart: false,
+    });
+    const concurrent = new DaemonClient({
+      socketPath: getSocketPath(),
+      agentName: 'cursor',
+      sessionName: 'shared',
+      autoStart: false,
+    });
+    try {
+      await owner.connect();
+      await concurrent.connect();
+      await owner.callTool('select_browser', { browserId: firstId });
+      await concurrent.callTool('select_browser', { browserId: secondId });
+
+      const guarded = await owner.callTool(
+        'tabs_context',
+        {},
+        undefined,
+        { expectedBrowserId: firstId },
+      );
+      expect(guarded.ok).toBe(false);
+      expect(guarded.error?.code).toBe('INVALID_ARGS');
+      expect(first.toolCalls().filter((call) => call['tool'] === 'tabs_context')).toHaveLength(
+        0,
+      );
+    } finally {
+      owner.close();
+      concurrent.close();
+    }
   });
 });
 

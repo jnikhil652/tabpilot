@@ -41,7 +41,7 @@ export * from './mcp.js';
 export * from './cli-tools.js';
 export * from './installer.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 
 const HELP = `tabpilot ${VERSION} — browser control for every coding agent
 
@@ -64,9 +64,12 @@ ${TOOL_NAMES.map((name) => `  tabpilot ${name}`).join('\n')}
 Tool options:
   --session <name>   reuse a named session (its own tab group)
   --agent <name>     agent name shown to the daemon
-  --browser <id>     pin the session to a connected browser profile
+  --browser <name>   pin the session to a browser profile by alias or browserId
   --json <object>    extra tool arguments as a JSON object
   --help             show this help, or help for one tool
+
+list_browsers prints each connected profile's browserId and optional browserAlias;
+--browser accepts either. A pinned session never falls back to another profile.
 
 Install options:
   --mcp              also register tabpilot in each agent's MCP config

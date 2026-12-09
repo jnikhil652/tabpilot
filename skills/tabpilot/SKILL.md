@@ -13,21 +13,24 @@ description: >
 TabPilot is the hands and eyes of the user's normal Chrome. You do the thinking.
 Drive it with `tabpilot <tool>` from the shell. This skill is enough: do not
 edit MCP configs and do not wait for an MCP server. You only see tabs in your
-own colour-coded tab group.
+own colour-coded tab group. If the user names a browser profile, resolve it with
+`list_browsers` first and pin the session with `--browser <alias|browserId>` (see below).
 
 Chrome shows its own "TabPilot started debugging this browser" bar while a tab
 is attached. That bar is expected. It goes away after the tab is idle.
 
 ## Start of every task
 
-1. Run `tabpilot tabs_context` before any other browser tool. It lists only this session's tabs (id, url, title, active).
-2. Need a new tab? Run `tabpilot tabs_create` (it opens inside your group).
-3. Need a tab the user already has open? Run `tabpilot tabs_adopt <tabId>` and stop. Adoption waits for the user to approve it in the side panel. Do not keep working as if the tab were yours.
+1. **Named browser first.** If the user names a browser or profile (for example "use `jnikhil652`"), run `tabpilot list_browsers` and find the profile whose `browserAlias` matches, case-insensitively. Read its `browserId` and pass that stable id with `--browser` on this and every later call, so the pin holds even if the alias is reassigned or the daemon restarts. If nothing matches, or two connected profiles share the alias, stop and ask — never guess between duplicates and never silently fall back to a different profile.
+2. Run `tabpilot tabs_context` before any other browser tool. It lists only this session's tabs (id, url, title, active). Use a distinct session name per task and profile.
+3. Need a new tab? Run `tabpilot tabs_create` (it opens inside your group).
+4. Need a tab the user already has open? Run `tabpilot tabs_adopt <tabId>` and stop. Adoption waits for the user to approve it in the side panel. Do not keep working as if the tab were yours.
 
 Global flags on every command:
 
 - `--session <name>` reuses a named session (its own tab group).
 - `--agent <name>` is the label the daemon records.
+- `--browser <alias|browserId>` pins the session to that connected profile.
 - `--json <object>` adds tool arguments as one JSON object.
 - Positional arguments fill the tool's main fields (`url`, `tabId`, `ref`, `query`, and so on).
 
@@ -69,7 +72,7 @@ tabpilot gif_record
 
 # Multi-browser
 tabpilot list_browsers
-tabpilot select_browser
+tabpilot select_browser --json '{"browserAlias":"jnikhil652"}'
 ```
 
 `batch` stops at the first error. One call for a short form is better than one turn per field:
@@ -77,6 +80,27 @@ tabpilot select_browser
 ```bash
 tabpilot batch --json '{"steps":[{"tool":"form_input","args":{"ref":"ref_2","value":"ada@example.com"}},{"tool":"click","args":{"ref":"ref_5"}}]}'
 ```
+
+## Multiple browsers and profiles
+
+Every extension profile has a stable `browserId` (`br_profile_<uuid>`) and an optional alias the user sets in the extension side panel under **Settings → Browser alias**. `tabpilot list_browsers` prints both.
+
+```bash
+tabpilot list_browsers
+```
+
+Look the alias up once with `list_browsers`, then pin it with `--browser` on the call that needs it:
+
+```bash
+tabpilot tabs_context --session curmed-admin-jnikhil652 --agent codex --browser jnikhil652
+```
+
+That is the shape for “Use `jnikhil652` to test the CurMed admin”. Use one named session per task/profile, like `curmed-admin-jnikhil652`. Passing the resolved `browserId` from `list_browsers` instead of the alias also works and keeps the pin even if the alias is reassigned.
+
+- Alias lookup is case-insensitive; an exact `browserId` always wins. If both are passed, `browserId` wins.
+- If two connected profiles share the alias, the call fails with the candidate ids. Ask the user or use the exact id; never pick one at random.
+- Never silently fall back from a named browser. If the profile is not connected, stop and report it.
+- A session pinned with `--browser` stays pinned. If the profile disconnects, calls fail with `NO_BROWSER_CONNECTED` rather than switching. Only an unpinned session falls back, first to the most recently registered connected profile, then to any remaining connected profile.
 
 ## Prefer refs
 
@@ -112,6 +136,7 @@ Do not read password fields, cookies, card numbers, or `chrome://` pages. Do not
 
 Stop and ask the user after 2–3 consecutive failures on the same goal. Also stop immediately, without retrying, when a call is waiting on the user:
 
+- a named browser that is missing, disconnected or matches more than one connected profile
 - site approval (Allow once / Allow for this agent / Always / Block)
 - a high-risk confirmation (buttons such as pay, buy, place order, send, delete, transfer, publish, or submit payment)
 

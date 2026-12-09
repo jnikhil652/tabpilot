@@ -141,6 +141,8 @@ export interface SessionManagerOptions {
 
 export interface BrowserRegistration {
   browserId?: string;
+  /** Optional display alias; omitting it clears a previously registered alias. */
+  browserAlias?: string;
   browser: string;
   profile: string;
   extVersion?: string;
@@ -150,6 +152,7 @@ export interface BrowserRegistration {
 
 export interface ConnectedBrowser {
   browserId: string;
+  browserAlias?: string;
   browser: string;
   profile: string;
   extVersion: string;
@@ -375,6 +378,7 @@ export class SessionManager {
     const existing = this.browsers.get(browserId);
     const browser: ConnectedBrowser = {
       browserId,
+      ...(input.browserAlias === undefined ? {} : { browserAlias: input.browserAlias }),
       browser: input.browser,
       profile: input.profile,
       extVersion: input.extVersion ?? existing?.extVersion ?? '0.0.0',
@@ -392,12 +396,9 @@ export class SessionManager {
   unregisterBrowser(browserId: string): boolean {
     const existed = this.browsers.delete(browserId);
 
-    for (const session of this.sessions.values()) {
-      if (session.browserId === browserId) {
-        session.browserId = undefined;
-      }
-    }
-
+    // Keep session pins: a pinned session must fail with NO_BROWSER_CONNECTED
+    // rather than silently falling back to another connected profile. It
+    // recovers when the same immutable id reconnects or the client reselects.
     if (this.lastFocusedBrowserId === browserId) {
       this.lastFocusedBrowserId = this.browsers.keys().next().value;
     }
@@ -425,10 +426,14 @@ export class SessionManager {
     return true;
   }
 
-  /** Session pin, else the last-focused connected browser, else any browser. */
+  /**
+   * Session pin, else the last-focused connected browser, else any browser.
+   * A pin is returned even while its profile is disconnected so callers fail
+   * with NO_BROWSER_CONNECTED instead of rerouting to another profile.
+   */
   getActiveBrowser(sessionId: string): string | undefined {
     const session = this.sessions.get(sessionId);
-    if (session?.browserId !== undefined && this.browsers.has(session.browserId)) {
+    if (session?.browserId !== undefined) {
       return session.browserId;
     }
 
