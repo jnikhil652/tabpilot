@@ -1,6 +1,6 @@
 {
   "name": "@tabpilot/extension",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "MV3 Chrome extension for TabPilot: CDP/TabPilot tool handlers, a11y tree + refs, overlay and side panel.",

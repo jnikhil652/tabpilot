@@ -164,7 +164,7 @@ describe('wire messages', () => {
       HelloAckMessageSchema.safeParse({
         type: 'hello_ack',
         protocolVersion: 1,
-        daemonVersion: '0.2.0',
+        daemonVersion: '0.2.1',
         startedAt: 1_700_000_000_000,
       }).success,
     ).toBe(true);

@@ -86,9 +86,9 @@ First message on every connection. The host **terminates** the extension's nativ
     "profile": "Default",
     "browserId": "br_profile_3f1c0a2e-7b14-4d2a-9c01-0a6e2b9d4f10",
     "browserAlias": "work",
-    "extVersion": "0.2.0",
+    "extVersion": "0.2.1",
     "browserVersion": "131.0.6778.0",
-    "hostVersion": "0.2.0"
+    "hostVersion": "0.2.1"
   }
 }
 ```
@@ -116,12 +116,12 @@ Success:
   "id": "h1",
   "type": "hello_ack",
   "sessionId": "sess_a3f",
-  "daemonVersion": "0.2.0",
+  "daemonVersion": "0.2.1",
   "startedAt": 1765060800000,
   "payload": {
     "ok": true,
     "protocolVersion": 1,
-    "peerVersion": "0.2.0",
+    "peerVersion": "0.2.1",
     "connId": "conn_91",
     "sessionId": "sess_a3f",
     "selectedBrowserId": "br_chrome_default"

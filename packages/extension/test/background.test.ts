@@ -278,7 +278,7 @@ function createNativeChrome(storage: IdentityStorage, events: string[] = []) {
   const chromeApi = {
     storage: { local: storage },
     runtime: {
-      getManifest: () => ({ version: '0.2.0' }),
+      getManifest: () => ({ version: '0.2.1' }),
       connectNative(_name: string): FakeNativePort {
         events.push('connect');
         const port: FakeNativePort = {
@@ -1074,14 +1074,14 @@ describe('NativePortClient registration', () => {
       chromeApi,
       browserId,
       browserAlias: 'jnikhil652',
-      extVersion: '0.2.0',
+      extVersion: '0.2.1',
       reconnectDelaysMs: [100_000],
     });
 
     client.connect();
     const first = await waitForHello(ports);
     expect(first).toMatchObject({ type: 'hello', browserId, browserAlias: 'jnikhil652' });
-    expect(first).toMatchObject({ extVersion: '0.2.0' });
+    expect(first).toMatchObject({ extVersion: '0.2.1' });
 
     // A reconnect (native port closed, service worker woke again) reuses the
     // already loaded identity instead of generating a new one.

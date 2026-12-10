@@ -149,7 +149,7 @@ export class NativePortClient {
     this.#registration = {
       browser: options.browser ?? 'chrome',
       profile: options.profile ?? 'Default',
-      extVersion: options.extVersion ?? manifestVersion ?? '0.2.0',
+      extVersion: options.extVersion ?? manifestVersion ?? '0.2.1',
       ...(options.browserVersion === undefined ? {} : { browserVersion: options.browserVersion }),
       ...(options.browserId === undefined ? {} : { browserId: options.browserId }),
       ...(options.browserAlias === undefined ? {} : { browserAlias: options.browserAlias }),
