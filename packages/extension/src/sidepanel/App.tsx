@@ -123,6 +123,11 @@ function runtime(): typeof chrome.runtime | undefined {
   return chrome.runtime;
 }
 
+/** Extension version from the manifest, e.g. "0.2.0". */
+function extensionVersion(): string | undefined {
+  return runtime()?.getManifest?.().version;
+}
+
 function storageLocal(): chrome.storage.LocalStorageArea | undefined {
   if (typeof chrome === 'undefined') {
     return undefined;
@@ -939,6 +944,7 @@ export function App() {
           </div>
           <div class="card"><h3>Debugger Idle Detach</h3><p class="meta">Detach after inactivity. Set to 0 to stay attached.</p><form class="inline-form idle-form" onSubmit={(event) => { void saveIdle(event); }}><input aria-label="Idle detach timeout in seconds" type="number" min="0" step="1" value={idleSeconds} onInput={(event) => { setIdleSeconds(event.currentTarget.value); setIdleSaved(false); }} /><span class="meta">seconds</span><button type="submit">Save</button>{idleSaved ? <span class="saved" role="status">Saved</span> : null}</form></div>
           <div class="note"><strong>Debugger infobar</strong><p>Chrome shows a debugging bar while TabPilot is attached. By default, it detaches after 30 seconds of inactivity and reconnects on the next action.</p></div>
+          {extensionVersion() ? <p class="version-footer">TabPilot v{extensionVersion()}</p> : null}
         </section>
       ) : null}
     </div>

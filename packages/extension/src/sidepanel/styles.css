@@ -57,3 +57,4 @@ kbd { margin-left: 2px; font: 9px var(--mono); padding: 2px 3px; border-radius: 
 .settings-panel .inline-form + .saved {
   margin: 6px 0 0;
 }
+.version-footer { margin: 4px 0 0; text-align: center; color: var(--muted); font: 10px var(--mono); }
