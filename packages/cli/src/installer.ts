@@ -20,7 +20,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DaemonClient, isSocketReachable, resolveCliEntry } from './client.js';
+import {
+  DaemonClient,
+  type DaemonSpawner,
+  ensureDaemonRunning,
+  isSocketReachable,
+  RESTART_DAEMON_HINT,
+  resolveCliEntry,
+  shutdownDaemon,
+  StaleDaemonError,
+  waitUntilDaemonDown,
+} from './client.js';
+import { CLI_VERSION } from './version.js';
 
 export const NATIVE_HOST_NAME = 'com.tabpilot.host';
 export const NATIVE_HOST_DESCRIPTION = 'TabPilot local browser bridge';
@@ -103,6 +114,10 @@ export interface InstallerOptions {
   confirm?: (question: string) => Promise<boolean>;
   /** Doctor may connect to an already-running daemon. Default false. */
   autoStartDaemon?: boolean;
+  /** `tabpilot doctor --restart`: replace the broker, then run the checks. */
+  restartDaemon?: boolean;
+  /** Test hook for the daemon `doctor --restart` spawns. */
+  spawnDaemon?: DaemonSpawner;
   /**
    * Also merge `tabpilot mcp` into detected agent configs.
    * Default false: Skill + CLI, no MCP edits.
@@ -130,6 +145,8 @@ export interface ResolvedInstallerOptions {
   confirm: (question: string) => Promise<boolean>;
   autoStartDaemon: boolean;
   mcp: boolean;
+  restartDaemon: boolean;
+  spawnDaemon?: DaemonSpawner;
 }
 
 interface BrowserSpec {
@@ -370,6 +387,8 @@ export function resolveInstallerOptions(options: InstallerOptions = {}): Resolve
     confirm: options.confirm ?? defaultConfirm,
     autoStartDaemon: options.autoStartDaemon ?? false,
     mcp: options.mcp ?? false,
+    restartDaemon: options.restartDaemon ?? false,
+    ...(options.spawnDaemon === undefined ? {} : { spawnDaemon: options.spawnDaemon }),
   };
 }
 
@@ -1131,10 +1150,113 @@ function agentEntryPresent(spec: AgentSpec, ctx: ResolvedInstallerOptions): bool
   }
 }
 
+function formatDaemonVersion(daemonVersion: string | undefined, startedAt?: number): string {
+  const reported = daemonVersion === undefined || daemonVersion === '' ? 'no version' : daemonVersion;
+  const started = startedAt === undefined ? '' : `, startedAt ${startedAt}`;
+  return `cli ${CLI_VERSION}, daemon ${reported}${started}`;
+}
+
+function daemonPidPath(socketPath: string): string {
+  return path.join(path.dirname(socketPath), 'daemon.pid');
+}
+
+/** SIGTERM the pid file next to the socket. Never signals this process. */
+function terminateDaemonPid(pidPath: string): string | undefined {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(pidPath, 'utf8').trim();
+  } catch {
+    return 'no pid file next to the socket';
+  }
+  const pid = Number(raw);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return 'pid file is not a process id';
+  }
+  if (pid === process.pid) {
+    return 'refusing to signal the current process';
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    return message;
+  }
+  return undefined;
+}
+
+/**
+ * Replace the broker listening on the doctor socket. A graceful `shutdown` is
+ * tried first; a broker that does not speak it is signaled via its pid file.
+ */
+async function restartDaemonForDoctor(
+  ctx: ResolvedInstallerOptions,
+  checks: DoctorCheck[],
+): Promise<void> {
+  const reachable = await isSocketReachable(ctx.socketPath);
+  if (reachable) {
+    let stopped = false;
+    try {
+      stopped = await shutdownDaemon(ctx.socketPath, 1500);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      doctorCheck(checks, 'daemon-restart', 'FAIL', `${message}. ${RESTART_DAEMON_HINT}`);
+      return;
+    }
+    if (!stopped) {
+      const signaled = terminateDaemonPid(daemonPidPath(ctx.socketPath));
+      if (signaled !== undefined) {
+        doctorCheck(
+          checks,
+          'daemon-restart',
+          'FAIL',
+          `the daemon did not shut down (${signaled}). ${RESTART_DAEMON_HINT}`,
+        );
+        return;
+      }
+      stopped = await waitUntilDaemonDown(ctx.socketPath, 1500);
+    }
+    if (!stopped) {
+      doctorCheck(
+        checks,
+        'daemon-restart',
+        'FAIL',
+        `the daemon did not exit after shutdown. ${RESTART_DAEMON_HINT}`,
+      );
+      return;
+    }
+  }
+
+  const ready = await ensureDaemonRunning({
+    socketPath: ctx.socketPath,
+    autoStart: true,
+    timeoutMs: 3000,
+    cliEntry: ctx.cliEntry,
+    nodePath: ctx.nodePath,
+    logger: (message) => {
+      ctx.stderr(`${message}\n`);
+    },
+    ...(ctx.spawnDaemon === undefined ? {} : { spawnDaemon: ctx.spawnDaemon }),
+  });
+  if (!ready) {
+    doctorCheck(
+      checks,
+      'daemon-restart',
+      'FAIL',
+      `the replacement daemon did not start. ${RESTART_DAEMON_HINT}`,
+    );
+    return;
+  }
+  doctorCheck(checks, 'daemon-restart', 'PASS', `daemon restarted on ${ctx.socketPath}`);
+}
+
 /** Check each install step and ping the extension end-to-end when possible. */
 export async function runDoctor(options: InstallerOptions = {}): Promise<DoctorReport> {
   const ctx = resolveInstallerOptions(options);
   const checks: DoctorCheck[] = [];
+
+  if (ctx.restartDaemon) {
+    await restartDaemonForDoctor(ctx, checks);
+  }
 
   if (fs.existsSync(ctx.binPath) && isExecutable(ctx.binPath)) {
     doctorCheck(checks, 'binary', 'PASS', ctx.binPath);
@@ -1264,6 +1386,7 @@ export async function runDoctor(options: InstallerOptions = {}): Promise<DoctorR
       'WARN',
       `no daemon on ${ctx.socketPath} (it starts on demand with the next tool call)`,
     );
+    doctorCheck(checks, 'daemon-version', 'WARN', `cli ${CLI_VERSION}, daemon not running`);
     doctorCheck(checks, 'browser-ping', 'WARN', 'skipped because the daemon is not running');
   } else {
     doctorCheck(checks, 'daemon', 'PASS', ctx.socketPath);
@@ -1274,7 +1397,13 @@ export async function runDoctor(options: InstallerOptions = {}): Promise<DoctorR
       startTimeoutMs: 1500,
     });
     try {
-      await client.connect();
+      const ack = await client.connect();
+      const versionDetail = formatDaemonVersion(ack.daemonVersion, ack.startedAt);
+      if (ack.daemonVersion === CLI_VERSION) {
+        doctorCheck(checks, 'daemon-version', 'PASS', versionDetail);
+      } else {
+        doctorCheck(checks, 'daemon-version', 'WARN', `${versionDetail}. ${RESTART_DAEMON_HINT}`);
+      }
       const result = await client.callTool('list_browsers', {}, 2000);
       const browsersListed =
         result.ok &&
@@ -1299,8 +1428,24 @@ export async function runDoctor(options: InstallerOptions = {}): Promise<DoctorR
         );
       }
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      doctorCheck(checks, 'browser-ping', 'WARN', `could not ping the daemon: ${message}`);
+      if (cause instanceof StaleDaemonError) {
+        doctorCheck(
+          checks,
+          'daemon-version',
+          'WARN',
+          `${formatDaemonVersion(cause.daemonVersion, cause.startedAt)}. ${RESTART_DAEMON_HINT}`,
+        );
+        doctorCheck(
+          checks,
+          'browser-ping',
+          'WARN',
+          'skipped because the daemon version does not match the cli',
+        );
+      } else {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        doctorCheck(checks, 'daemon-version', 'WARN', `cli ${CLI_VERSION}, daemon unknown`);
+        doctorCheck(checks, 'browser-ping', 'WARN', `could not ping the daemon: ${message}`);
+      }
     } finally {
       client.close();
     }

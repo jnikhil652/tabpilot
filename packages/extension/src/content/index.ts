@@ -3,17 +3,29 @@
  *
  * Registers one `chrome.runtime.onMessage` listener that serves the tools which
  * must run in the page: `read_page`, `find`, `get_page_text`, `resolve_ref`,
- * `form_input` and the overlay controls. Importing this module outside a real
- * extension (JSDOM unit tests, a plain page) is safe because the registration
- * is guarded on `chrome.runtime` being present.
+ * `resolve_file_input`, `form_input`, `prepare_type` and the overlay controls.
+ * Importing this module outside a real extension (JSDOM unit tests, a plain
+ * page) is safe because the registration is guarded on `chrome.runtime`.
  */
 
 import { buildA11yTree } from './a11y-tree';
 import { getRefTarget, setFormInput, type FormInputValue } from './dom-actions';
+import {
+  clearFileInputMarker,
+  markFileInput,
+  resolveFileInput,
+} from './file-input';
 import { findElements } from './find';
 import { AgentOverlay } from './overlay';
 import { extractPageText } from './page-text';
 import { refRegistry, type RefRegistry } from './refs';
+import {
+  clearTypeTarget,
+  execTypeText,
+  focusTypeTarget,
+  prepareTypeTarget,
+  readTypeTarget,
+} from './type-target';
 
 export interface ContentRequest {
   type: string;
@@ -124,6 +136,73 @@ export function handleContentMessage(
       case 'resolve_ref': {
         const target = getRefTarget(requireRef(args), registry);
         return { ok: true, ...target };
+      }
+
+      case 'resolve_file_input': {
+        const ref = asString(args['ref']);
+        const selector = asString(args['selector']);
+        const resolved = resolveFileInput({
+          doc,
+          registry,
+          ...(ref === undefined ? {} : { ref }),
+          ...(selector === undefined ? {} : { selector }),
+        });
+        if (!resolved.found) {
+          if (resolved.error !== undefined) {
+            return { ok: false, error: resolved.error };
+          }
+          return { ok: true, found: false };
+        }
+        const marker = markFileInput(resolved.input);
+        return { ok: true, found: true, via: resolved.via, marker };
+      }
+
+      case 'clear_file_input': {
+        const marker = asString(args['marker']);
+        if (marker !== undefined) {
+          clearFileInputMarker(doc, marker);
+        }
+        return { ok: true };
+      }
+
+      case 'prepare_type': {
+        const ref = asString(args['ref']);
+        const state = prepareTypeTarget(doc, ref, (id) => registry.resolve(id));
+        return { ok: true, ...state };
+      }
+
+      case 'focus_type_target': {
+        const marker = asString(args['marker']);
+        if (marker === undefined || marker === '') {
+          return { ok: false, error: 'type target is gone' };
+        }
+        const state = focusTypeTarget(doc, marker);
+        return { ok: true, ...state };
+      }
+
+      case 'read_type_target': {
+        const marker = asString(args['marker']);
+        if (marker === undefined || marker === '') {
+          return { ok: false, error: 'type target is gone' };
+        }
+        return { ok: true, ...readTypeTarget(doc, marker) };
+      }
+
+      case 'exec_type': {
+        const marker = asString(args['marker']);
+        const text = asString(args['text']);
+        if (marker === undefined || marker === '' || text === undefined) {
+          return { ok: false, error: 'type target is gone' };
+        }
+        return { ok: true, ...execTypeText(doc, marker, text) };
+      }
+
+      case 'clear_type_target': {
+        const marker = asString(args['marker']);
+        if (marker !== undefined && marker !== '') {
+          clearTypeTarget(doc, marker);
+        }
+        return { ok: true };
       }
 
       case 'form_input': {

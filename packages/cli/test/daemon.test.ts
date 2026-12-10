@@ -21,7 +21,9 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DaemonClient } from '../src/client.js';
-import { type DaemonOptions, startDaemon, type TabPilotDaemon } from '../src/daemon.js';
+import { parseCliToolArgs, toolUsage } from '../src/cli-tools.js';
+import { type DaemonOptions, startDaemon, type TabPilotDaemon, switchBrowserWaitNotice } from '../src/daemon.js';
+import { main } from '../src/index.js';
 import {
   createHostBridge,
   type HostBridge,
@@ -1152,5 +1154,247 @@ describe('audit log', () => {
     expect((entry['args'] as Wire)['text']).toBe('[redacted]');
     expect((entry['args'] as Wire)['tabId']).toBe(4);
     expect(JSON.stringify(entry)).not.toContain('hunter2');
+  });
+});
+
+describe('switch_browser', () => {
+  async function startNoticing(notices: string[]): Promise<TabPilotDaemon> {
+    return startTestDaemon({
+      notice: (text) => {
+        notices.push(text);
+      },
+    });
+  }
+
+  async function captureStdout(run: () => Promise<number>): Promise<string> {
+    const chunks: string[] = [];
+    const original = process.stdout.write;
+    process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      expect(await run()).toBe(0);
+    } finally {
+      process.stdout.write = original;
+    }
+    return chunks.join('');
+  }
+
+  it('pins a connected profile immediately and keeps the previous tab group', async () => {
+    const notices: string[] = [];
+    const daemon = await startNoticing(notices);
+    const firstId = stableBrowserId();
+    const secondId = stableBrowserId();
+    const first = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: firstId,
+      browserAlias: 'Work',
+    });
+    const second = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: secondId,
+      browserAlias: 'Personal',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+    daemon.sessions.addTab(sessionId, 42);
+
+    const switched = toolResultOf(
+      await client.call(sessionId, 'switch_browser', { browserAlias: 'Work' }),
+    );
+    expect(switched).toEqual({ browserId: firstId, browserAlias: 'Work' });
+    expect(notices).toEqual([]);
+    expect(daemon.sessions.getSessionTabs(sessionId)).toEqual([42]);
+    expect(daemon.sessions.getActiveBrowser(sessionId)).toBe(firstId);
+
+    const callId = client.startCall(sessionId, 'tabs_context', {});
+    const forwarded = await first.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === callId,
+    );
+    expect(second.hasToolCall(callId)).toBe(false);
+    first.respond(forwarded, {
+      tabs: [{ tabId: 42, url: 'https://example.com/', title: 'Example', active: true }],
+    });
+    expect((await client.result(callId))['ok']).toBe(true);
+    expect(daemon.sessions.getSessionTabs(sessionId)).toEqual([42]);
+
+    const moved = toolResultOf(
+      await client.call(sessionId, 'switch_browser', { browserId: secondId }),
+    );
+    expect(moved['browserId']).toBe(secondId);
+    expect(daemon.sessions.getSessionTabs(sessionId)).toEqual([42]);
+    const movedCall = client.startCall(sessionId, 'tabs_context', {});
+    const movedForwarded = await second.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === movedCall,
+    );
+    expect(first.hasToolCall(movedCall)).toBe(false);
+    second.respond(movedForwarded, { tabs: [] });
+    expect((await client.result(movedCall))['ok']).toBe(true);
+  });
+
+  it('waits until the named profile connects, then pins it', async () => {
+    const notices: string[] = [];
+    const daemon = await startNoticing(notices);
+    const stderr: string[] = [];
+    const user = new DaemonClient({
+      socketPath: getSocketPath(),
+      agentName: 'cursor',
+      autoStart: false,
+      stderr: (text) => {
+        stderr.push(text);
+      },
+    });
+    const browserId = stableBrowserId();
+    try {
+      await user.connect();
+      const sessionId = user.sessionId;
+      expect(sessionId).toBeDefined();
+
+      let settled = false;
+      const pending = user
+        .callTool('switch_browser', { browserId, timeoutMs: 5000 })
+        .then((result) => {
+          settled = true;
+          return result;
+        });
+
+      await waitFor(() => notices.length > 0 && stderr.length > 0, 'the wait notice');
+      expect(settled).toBe(false);
+      expect(notices).toEqual([`${switchBrowserWaitNotice(browserId)}\n`]);
+      expect(stderr).toEqual(notices);
+
+      const host = openHostDeferred({
+        awaitExtensionIdentity: true,
+        browser: 'chrome',
+        profile: 'Default',
+      });
+      const before = host.helloAckCount();
+      host.sendHello({ browserId, browserAlias: 'Later' });
+      await host.awaitNextHelloAck(before);
+
+      const result = await pending;
+      expect(result.ok).toBe(true);
+      expect(result.result).toMatchObject({ browserId, browserAlias: 'Later' });
+      const waitedMs = (result.result as Wire)['waitedMs'];
+      expect(typeof waitedMs).toBe('number');
+      expect(waitedMs as number).toBeGreaterThanOrEqual(0);
+      expect(daemon.sessions.getActiveBrowser(sessionId as string)).toBe(browserId);
+    } finally {
+      user.close();
+    }
+  });
+
+  it('times out and lists the browsers that are connected', async () => {
+    const notices: string[] = [];
+    await startNoticing(notices);
+    const connectedId = stableBrowserId();
+    await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: connectedId,
+      browserAlias: 'Personal',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+
+    const result = await client.call(sessionId, 'switch_browser', {
+      browserAlias: 'Work',
+      timeoutMs: 200,
+    });
+    expect(result['ok']).toBe(false);
+    expect(errorCodeOf(result)).toBe('NO_BROWSER_CONNECTED');
+    const error = result['error'] as Wire;
+    const message = String(error['message']);
+    expect(message).toContain('Chrome profile "Work"');
+    expect(message).toContain(`Personal (${connectedId})`);
+    expect(String(error['nextStep'])).toContain('TabPilot extension');
+    expect(notices).toEqual([`${switchBrowserWaitNotice('Work')}\n`]);
+
+    const tooLong = await client.call(sessionId, 'switch_browser', { timeoutMs: 300_001 });
+    expect(errorCodeOf(tooLong)).toBe('INVALID_ARGS');
+  });
+
+  it('with no selector waits for a browser that is not already connected', async () => {
+    const notices: string[] = [];
+    const daemon = await startNoticing(notices);
+    const existingId = stableBrowserId();
+    const freshId = stableBrowserId();
+    const existing = await openHost({
+      browser: 'chrome',
+      profile: 'Default',
+      browserId: existingId,
+      browserAlias: 'Work',
+    });
+    const client = await openClient();
+    const sessionId = (await client.hello('cursor'))['sessionId'] as string;
+    await client.call(sessionId, 'select_browser', { browserId: existingId });
+    daemon.sessions.addTab(sessionId, 7);
+
+    let settled = false;
+    const pending = client
+      .call(sessionId, 'switch_browser', { timeoutMs: 5000 })
+      .then((result) => {
+        settled = true;
+        return result;
+      });
+
+    await waitFor(() => notices.length > 0, 'the new-profile notice');
+    expect(settled).toBe(false);
+    expect(notices).toEqual([`${switchBrowserWaitNotice(undefined)}\n`]);
+    expect(daemon.sessions.getSession(sessionId)?.browserId).toBe(existingId);
+    expect(daemon.sessions.getSessionTabs(sessionId)).toEqual([7]);
+
+    const beforeRepeat = existing.helloAckCount();
+    existing.sendHello({ browserId: existingId, browserAlias: 'Work' });
+    await existing.awaitNextHelloAck(beforeRepeat);
+    await delay(30);
+    expect(settled).toBe(false);
+    expect(daemon.sessions.getSession(sessionId)?.browserId).toBe(existingId);
+
+    const fresh = openHostDeferred({
+      awaitExtensionIdentity: true,
+      browser: 'chrome',
+      profile: 'Default',
+    });
+    const beforeFresh = fresh.helloAckCount();
+    fresh.sendHello({ browserId: freshId, browserAlias: 'Personal' });
+    await fresh.awaitNextHelloAck(beforeFresh);
+
+    const switched = toolResultOf(await pending);
+    expect(switched['browserId']).toBe(freshId);
+    expect(switched['browserAlias']).toBe('Personal');
+    expect(typeof switched['waitedMs']).toBe('number');
+    expect(daemon.sessions.getActiveBrowser(sessionId)).toBe(freshId);
+    expect(daemon.sessions.getSessionTabs(sessionId)).toEqual([7]);
+
+    const callId = client.startCall(sessionId, 'tabs_context', {});
+    const forwarded = await fresh.inbox.next(
+      (message) => message.type === 'tool_call' && message.id === callId,
+    );
+    expect(existing.hasToolCall(callId)).toBe(false);
+    fresh.respond(forwarded, { tabs: [] });
+    expect((await client.result(callId))['ok']).toBe(true);
+  });
+
+  it('shows switch_browser in CLI help', async () => {
+    expect(parseCliToolArgs('switch_browser', ['--browser-alias', 'Work', '--timeout-ms', '1500'])).toMatchObject({
+      tool: 'switch_browser',
+      args: { browserAlias: 'Work', timeoutMs: 1500 },
+    });
+    expect(parseCliToolArgs('switch_browser', []).args).toEqual({});
+    const usage = toolUsage('switch_browser');
+    expect(usage).toContain('--timeout-ms');
+    expect(usage).toContain('--browser-alias');
+    expect(usage).toContain('--browser-id');
+
+    const toolHelp = await captureStdout(() => main(['switch_browser', '--help']));
+    expect(toolHelp).toContain('switch_browser');
+    expect(toolHelp).toContain('waiting for that profile');
+    const listing = await captureStdout(() => main(['--help']));
+    expect(listing).toContain('tabpilot switch_browser');
+    expect(listing).toContain('switch_browser pins a connected profile immediately');
   });
 });

@@ -16,6 +16,10 @@ export enum TabPilotErrorCode {
   CDP_ERROR = 'CDP_ERROR',
   INVALID_ARGS = 'INVALID_ARGS',
   NOT_FOUND = 'NOT_FOUND',
+  /** Nothing is accepting connections on the daemon socket, or the connect failed. */
+  DAEMON_UNREACHABLE = 'DAEMON_UNREACHABLE',
+  /** The process was denied connect on the daemon socket (EACCES / EPERM). */
+  PERMISSION_DENIED = 'PERMISSION_DENIED',
   INTERNAL_ERROR = 'INTERNAL_ERROR',
 }
 

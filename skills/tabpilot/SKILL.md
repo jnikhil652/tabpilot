@@ -24,7 +24,7 @@ is attached. That bar is expected. It goes away after the tab is idle.
 1. **Named browser first.** If the user names a browser or profile (for example "use `jnikhil652`"), run `tabpilot list_browsers` and find the profile whose `browserAlias` matches, case-insensitively. Read its `browserId` and pass that stable id with `--browser` on this and every later call, so the pin holds even if the alias is reassigned or the daemon restarts. If nothing matches, or two connected profiles share the alias, stop and ask — never guess between duplicates and never silently fall back to a different profile.
 2. Run `tabpilot tabs_context` before any other browser tool. It lists only this session's tabs (id, url, title, active). Use a distinct session name per task and profile.
 3. Need a new tab? Run `tabpilot tabs_create` (it opens inside your group).
-4. Need a tab the user already has open? Run `tabpilot tabs_adopt <tabId>` and stop. Adoption waits for the user to approve it in the side panel. Do not keep working as if the tab were yours.
+4. Need a tab the user already has open? Run `tabpilot tabs_adopt --active` for the focused tab, or `tabpilot tabs_adopt --url <substring>` (add `--title` to narrow it). One match waits for side-panel approval; stop and do not keep working as if the tab were yours. If several tabs match, call `tabpilot tabs_adopt <tabId>` with one of the returned ids.
 
 Global flags on every command:
 
@@ -68,12 +68,17 @@ tabpilot network
 tabpilot dialog accept
 tabpilot dialog dismiss
 tabpilot file_upload
+tabpilot file_upload --json '{"selector":"input[type=file]","paths":["./cover.png"]}'
 tabpilot gif_record
+tabpilot gif_record export --json '{"showClicks":true,"showLabels":true,"quality":"medium","fps":8,"maxWidth":1280,"filename":"walkthrough.gif"}'
 
 # Multi-browser
 tabpilot list_browsers
 tabpilot select_browser --json '{"browserAlias":"jnikhil652"}'
+tabpilot switch_browser --json '{"browserAlias":"jnikhil652"}'
 ```
+
+`type` returns `verified` (true when the text landed) and `method` (`insertText`, `keyEvents`, or `execCommand`). A contenteditable counts. `switch_browser` pins a connected profile immediately, or waits for it to connect.
 
 `batch` stops at the first error. One call for a short form is better than one turn per field:
 

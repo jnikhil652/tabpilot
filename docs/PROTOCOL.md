@@ -107,6 +107,8 @@ Success:
 | `sessionId` | Present for `mcp` and `cli`. New id unless `payload.session` matched an existing live session. |
 | `browserId` | Present for `host`. Stable id of this browser profile. |
 | `selectedBrowserId` | Present for `mcp` / `cli` when a browser is already selected; otherwise omitted and browser tools fail with `NO_BROWSER_CONNECTED`. |
+| `daemonVersion` | Package version of the broker. Optional. Brokers from before this field omit it. A client treats a missing or different value as a stale broker. |
+| `startedAt` | Unix ms when that daemon process started. Omitted together with `daemonVersion` by older brokers. |
 
 ```json
 {
@@ -114,6 +116,8 @@ Success:
   "id": "h1",
   "type": "hello_ack",
   "sessionId": "sess_a3f",
+  "daemonVersion": "0.2.0",
+  "startedAt": 1765060800000,
   "payload": {
     "ok": true,
     "protocolVersion": 1,
@@ -126,6 +130,8 @@ Success:
 ```
 
 Failure (`payload.ok: false`) uses `error: { code, message }` and the sender then closes. The only handshake code is `PROTOCOL_MISMATCH`.
+
+`daemonVersion` (package version of the broker) and `startedAt` (unix ms when that process started) are optional top-level fields on `hello_ack`. Brokers from before this field omit them. A client treats a missing or different `daemonVersion` as a stale broker.
 
 ### 4.3 `tool_call`
 
@@ -241,6 +247,16 @@ Either direction, on both transports. `payload` is `{ "ts": <unix ms> }`. `pong`
 
 The host pings the extension at least every **25s** so the MV3 service worker stays awake. Socket peers ping every **30s**. Three missed `pong`s and the sender treats the peer as dead and reconnects (host retries; mcp/cli respawn the daemon only if the socket is gone).
 
+### 4.9 `shutdown`
+
+Local client → daemon, after `hello`. The daemon accepts it only from a client on this machine (the Unix socket, or loopback). A host connection is refused with `tool_result` / `INVALID_ARGS` and the broker stays up.
+
+```json
+{ "v": 1, "id": "sd1", "type": "shutdown" }
+```
+
+The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the socket, unlinks it and exits. A client uses this to replace a stale broker it spawned. It tries at most once per process. A broker that does not understand `shutdown` is left running, and the client reports `restart the daemon: pkill -f 'tabpilot daemon' or tabpilot doctor --restart`.
+
 ## 5. Routing and sessions
 
 - A **session** is one MCP connection or one CLI `--session` name. The daemon assigns `sessionId`. The label shown on the Chrome tab group comes from `clientInfo.name` plus a short suffix (for example `Codex · a3f`).
@@ -260,35 +276,50 @@ The host pings the extension at least every **25s** so the MV3 service worker st
 | `tabs_context` | `{}` | `{ tabs: [{ tabId, url, title, active, groupId }] }` |
 | `tabs_create` | `{ url? }` | `{ tabId, url, title }` — created inside the session group |
 | `tabs_close` | `{ tabId }` | `{ closed: true }` |
-| `tabs_adopt` | `{ tabId }` | `{ tabId, url, title }` — requires `adopt_tab` approval |
+| `tabs_adopt` | exactly one of `{ tabId }`, `{ active: true }`, `{ url, title? }` | One match: `{ tabId, url, title }` after `adopt_tab` approval. Several matches: `{ adopted: false, message, candidates: [{ tabId, title, url }] }` with `_meta.untrusted: true`, and the tab is not moved |
 | `navigate` | `{ url? , direction?: "back"\|"forward"\|"reload", wait?: "load"\|"networkidle", timeoutMs? }` | `{ tabId, url, title }` — waits for `webNavigation.onCompleted`, then network idle when `wait` is `networkidle` |
 | `screenshot` | `{ region?: { x, y, width, height } \| { ref } }` | `{ handle, mimeType: "image/jpeg", width, height, scale, byteLength }` — JPEG quality 70, width ≤ 1280. `scale` maps screenshot pixels back to CSS pixels |
 | `click` | `{ ref? , x? , y? , button?: "left"\|"right"\|"middle", clickCount? }` | `{ clicked: true }` — `ref` or `x`+`y` required. Scrolls the ref into view and uses its centre. CDP `Input.dispatchMouseEvent` |
 | `hover` | `{ ref? , x? , y? }` | `{ hovered: true }` |
 | `drag` | `{ fromRef? , toRef? , from?: { x, y }, to?: { x, y } }` | `{ dragged: true }` |
-| `type` | `{ text, ref? , submit? }` | `{ typed: true }` — CDP `Input.insertText` |
+| `type` | `{ text, ref? , submit? }` | `{ typed: true, verified, method: "insertText"\|"keyEvents"\|"execCommand", warning? }` — focuses a ref's editable target (the node itself, or the deepest contenteditable, text box, textarea, or input inside it, including an open shadow root), then `Input.insertText`, per-key events, then `execCommand('insertText')`. `warning` is set when `verified` is false. |
 | `key` | `{ key }` | `{ pressed: true }` — chord string such as `cmd+a`, CDP `Input.dispatchKeyEvent` |
 | `scroll` | `{ direction: "up"\|"down"\|"left"\|"right", amount? , ref? , x? , y? }` | `{ scrolled: true }` |
 | `read_page` | `{ ref? , interactiveOnly? , depth? , maxChars? }` | `{ tree, truncated, handle? }` — compact a11y tree, `ref_N` ids |
-| `find` | `{ query, limit? }` | `{ matches: [{ ref, role, name, score }] }` — fuzzy match on role / name / text / placeholder / label. No model |
+| `find` | `{ query, limit? }` | `{ matches: [{ ref, role, name, score }] }` — local fuzzy match, no model. A query may be a phrase: stopwords and colour words are dropped, role words (`button`, `field`) boost that role, synonyms score as weaker hits, ordinals (`first`, `#2`) pick among ties, and position words (`top`, `header`) add a soft boost |
 | `get_page_text` | `{ cursor? , maxChars? }` | `{ text, next? }` — main text plus a cursor |
 | `form_input` | `{ ref, value? , checked? , selected? }` | `{ set: true }` — fires `input` and `change` |
 | `eval_js` | `{ expression }` | `{ value }` — off by default on sensitive sites. Refused scripts that read `document.cookie` or password fields come back `INVALID_ARGS` (best effort) |
 | `console` | `{ pattern? , limit? }` | `{ messages: [{ level, text, ts, url? }] }` — ring buffer, `pattern` is a regex |
 | `network` | `{ pattern? , includeBody? , limit? }` | `{ requests: [{ url, method, status, type, timingMs }], handle? }` — bodies only when asked, size-capped |
 | `wait_for` | `{ text? , selector? , ref? , url? , networkIdle? , timeoutMs? }` | `{ matched: true, url }` — at least one condition |
-| `file_upload` | `{ ref, paths: string[] }` | `{ uploaded: true }` — daemon rejects paths outside allowed dirs with `INVALID_ARGS` before the extension runs |
+| `file_upload` | `{ ref? , selector? , paths: string[] }` (at least one of `ref` or `selector`) | `{ uploaded: true, via }` — `via` is `self`, `descendant`, `label`, `nearby`, `selector`, or `file-chooser`. Hidden and zero-size inputs count; a ref is resolved from the element itself, a descendant, its label, or a nearby input, and a native file chooser is accepted. The daemon rejects paths outside allowed dirs with `INVALID_ARGS` before the extension runs |
 | `upload_image` | `{ ref? , path? , handle? , mimeType? }` | `{ uploaded: true }` — paste or drop; one of `path` or `handle` |
 | `resize_window` | `{ width, height, windowId? }` | `{ width, height }` |
-| `gif_record` | `{ action: "start"\|"stop"\|"export" }` | `{ recording, path? , handle? }` — frames on each action plus before/after. Export writes `~/Downloads/tabpilot/` |
+| `gif_record` | `{ action: "start"\|"stop"\|"export", showClicks?: boolean, showLabels?: boolean, quality?: 1–30\|"low"\|"medium"\|"high", fps?: number, delayMs?: number, maxWidth?: number, filename?: string }` | `{ recording, path? , handle? }` — frames on each action plus before/after. `showClicks` and `showLabels` default to true, `quality` to `medium` (10). `delayMs` wins over `fps`. Export writes `~/Downloads/tabpilot/`. Click, hover, drag, type, key, scroll and navigate actions are captioned; password typing is stored as `type "(password)"` with the text omitted. |
 | `batch` | `{ calls: [{ name, args }] }` | `{ results: [result or error], stoppedAt? }` — same tools except `batch`. Stops at the first error; `stoppedAt` is that index. The outer `tool_result` is `ok: true` when the batch itself was accepted |
 | `list_browsers` | `{}` | `{ browsers: [{ browserId, browserAlias? , browser, profile, focused, extVersion }] }` |
 | `select_browser` | `{ browserId? , browserAlias? }` (one required) | `{ browserId, browserAlias? }` |
+| `switch_browser` | `{ browserId? , browserAlias? , timeoutMs? }` (all optional; default timeout 60s, max 300s) | `{ browserId, browserAlias? , waitedMs? }` — pins immediately when the profile is already connected. Otherwise the daemon waits, emits a `browser_wait` event, and returns after the match connects. No id or alias waits for a profile that was not connected when the call started. |
 | `dialog` | `{ action: "read"\|"accept"\|"dismiss", promptText? }` | `{ open, type? , message? }` — CDP `Page.handleJavaScriptDialog` |
+
+`tabs_adopt` selectors are mutually exclusive. `tabId` adopts that tab. `active: true` adopts the focused tab of the last-focused **normal** window on the selected browser profile (popup and devtools windows are skipped). `url` is a case-insensitive substring of the tab URL; `title`, when present, is a second case-insensitive substring and is only valid together with `url`. URL matching skips tabs already in any TabPilot group, plus `chrome://`, `chrome-extension://`, and Chrome Web Store pages (`chromewebstore.google.com`, `chrome.google.com/webstore`). No remaining match is `INVALID_ARGS` with a hint to pass `tabId` or `active: true`. More than one match does not adopt and does not ask for approval; the agent calls `tabs_adopt` again with one `tabId`. Titles and URLs in `candidates` are page data. A single match still waits for the side-panel adopt approval.
+
+### Side panel `share_tab`
+
+The side panel sends this to the extension background (not over the daemon socket):
+
+```json
+{ "type": "share_tab", "sessionId": "sess_a3f", "tabId": 12 }
+```
+
+`tabId` may be omitted; the background then uses the same focused normal-window tab as `active: true`. The user chose the session, so the tab moves into that session's group with no adopt approval, and the next `tabs_context` for that session includes it. `chrome://`, `chrome-extension://`, Web Store pages, and tabs already in a TabPilot group are refused. `get_state` includes `activeTab` (`tabId`, `url`, `title`, `shareable`, `reason?`) so the panel can disable **Share this tab with…** for those pages.
 
 `ref` values are `ref_` plus a positive integer (`ref_1`), allocated by the content script, and are only meaningful for the tab that minted them.
 
 `select_browser` resolves an exact `browserId` first, then an exact case-insensitive `browserAlias`; if both are supplied, `browserId` wins. A missing alias or one shared by several connected profiles is `INVALID_ARGS` with the candidate ids in `error.details`; agents must choose the exact id rather than guessing. Once pinned, the session keeps that profile until reselected or disconnected.
+
+`switch_browser` uses the same resolution. A connected match is pinned immediately and the result omits `waitedMs`. A missing profile waits until one connects (or until `timeoutMs`, default 60000, max 300000) and then returns `{ browserId, browserAlias?, waitedMs }`. While waiting, the daemon writes one stderr line, `waiting for Chrome profile <selector> to connect — open it with the TabPilot extension enabled`, and sends the same text to that client as an `event` of kind `browser_wait`. With neither `browserId` nor `browserAlias`, it waits for a profile that was not connected at the start of the call. A timeout is `NO_BROWSER_CONNECTED` and lists the profiles connected at that moment. Switching pins does not clear the session's existing tab ids; the next `tabs_context` is routed to the newly pinned profile. An alias shared by several connected profiles fails immediately, the same way `select_browser` does.
 
 An unknown `name` or an args object that fails the schema is `INVALID_ARGS`. A tool that needs a browser and has no `selectedBrowserId` is `NO_BROWSER_CONNECTED`. A `tabId` outside the session group is `TAB_NOT_IN_SESSION`.
 
@@ -334,10 +365,12 @@ Success returns the stored JSON result (still wrapped per §9) or `{ mimeType, b
 | `TAB_NOT_IN_SESSION` | Tab is missing or belongs to another session. | `tab not in your session — call tabs_context` |
 | `APPROVAL_TIMEOUT` | No `approval_response` within 120s. | `approval timed out — approve the site in the side panel and retry` |
 | `HIGH_RISK_DENIED` | User denied a high-risk click or a tab adopt. | `high-risk action denied — the user rejected the confirmation` |
-| `NO_BROWSER_CONNECTED` | No host is connected, or the session has not selected one. | `no browser connected — open Chrome with the TabPilot extension` |
+| `NO_BROWSER_CONNECTED` | No host is connected, the session has not selected one, or a pinned profile disconnected. Also a `switch_browser` timeout: the message then lists the profiles connected at that moment. | `no browser connected — open Chrome with the TabPilot extension` |
 | `DIALOG_OPEN` | A JavaScript dialog is blocking the tab. | `a JavaScript dialog is open — call dialog to accept or dismiss it` |
 | `CDP_ERROR` | `chrome.debugger` / CDP failed. `message` includes the CDP error string. | `debugger error — detach and retry, or reload the tab` |
 | `INVALID_ARGS` | Schema failure, bad ref, path outside allowed dirs, refused `eval_js`, unknown handle or tool name. | `invalid arguments — check the tool schema and retry` |
+| `DAEMON_UNREACHABLE` | The daemon socket is missing, refuses the connection, or fails for another reason. | `no daemon listening on <path> — start it with "tabpilot daemon" and retry` |
+| `PERMISSION_DENIED` | Connecting to the daemon socket failed with EACCES or EPERM (often an agent sandbox blocking Unix sockets). | `permission denied connecting to the TabPilot daemon socket <path> — the agent sandbox may block Unix sockets; rerun with sandbox escalation / network access` |
 
 Password-field values, card data, and cookie reads are never returned. A tool that would do so fails with `INVALID_ARGS` or `BLOCKED_URL`, not with a partial result.
 

@@ -62,9 +62,12 @@ Install the CLI, native host, and shared skill (no MCP config edits), then check
 ```bash
 node packages/cli/dist/index.js install
 tabpilot doctor
+tabpilot doctor --restart
 ```
 
 `tabpilot install` writes a Node launcher to `~/.tabpilot/bin/tabpilot` (pointing at the built CLI), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that binary exists). After that, `tabpilot` is on `PATH` (open a new shell if `~/.local/bin` was not already there). Agents with the skill call `tabpilot <tool>` directly.
+
+`tabpilot doctor` prints the CLI version and the broker's `daemonVersion` from `hello_ack`. A missing or different version means a stale broker is still bound to `~/.tabpilot/run.sock`. `tabpilot doctor --restart` sends `shutdown` and starts the current build. The CLI also restarts a stale broker once, by itself, after `hello`. A socket connect that fails with EACCES or EPERM is `PERMISSION_DENIED` (often an agent sandbox blocking Unix sockets) and is not reported as a missing daemon.
 
 MCP registration is opt-in:
 
@@ -111,6 +114,8 @@ tabpilot tabs_context --session curmed-admin-jnikhil652 --agent codex --browser 
 
 That example is the shape for “Use `jnikhil652` to test the CurMed admin”. One named session per task/profile, such as `curmed-admin-jnikhil652`. A session pinned with `--browser` stays pinned: if that profile disconnects, its calls fail with `NO_BROWSER_CONNECTED` instead of silently rerouting to another profile. Only unpinned sessions fall back: first to the most recently registered connected profile, then to any remaining connected profile. The daemon does not track live Chrome window focus, so `focused` in `list_browsers` means “most recently registered”, not “currently in front”.
 
+`switch_browser` pins the same way, and waits when the profile is not connected yet (default 60 seconds, max 300). With no id or alias it waits for a profile that was not connected when the call started. A timeout is `NO_BROWSER_CONNECTED` and lists the profiles connected at that moment.
+
 ## Tools
 
 CLI subcommands are the primary tool names. MCP uses the same names when it is enabled. Call `tabs_context` first. Page-authored text comes back inside `<untrusted-page-content>` with `_meta.untrusted: true`. Screenshots and other bulky results return a handle; `fetch_handle` (or `tabpilot fetch <handle>`) reads the bytes from the daemon. Handles are session-scoped and expire after 10 minutes.
@@ -120,30 +125,31 @@ CLI subcommands are the primary tool names. MCP uses the same names when it is e
 | `tabs_context` | This session's tabs: id, url, title, active. |
 | `tabs_create` | Open a tab inside the session's colour-coded group. |
 | `tabs_close` | Close a tab that belongs to the session. |
-| `tabs_adopt` | Move a tab you already have open into the session group. Needs an approval. |
+| `tabs_adopt` | Move an already-open tab into the session group. Pass a tab id, `--active` for the focused tab, or `--url` (optional `--title`). One match needs an approval. Several matches are listed and not adopted. The side panel can share the current tab into a session directly. |
 | `navigate` | URL, back, forward, or reload. Waits for load, then network idle when asked. |
 | `screenshot` | JPEG (quality 70, width ≤ 1280) plus the scale factor that maps pixels back to CSS. Optional region. |
 | `click` | By `ref` (preferred) or `x,y`. Scrolls the ref into view and clicks its centre. |
 | `hover` | Pointer move by ref or coordinates. |
 | `drag` | Drag between refs or points. |
-| `type` | Insert text. Optional submit. |
+| `type` | Insert text into an input, textarea, or contenteditable (including an open shadow root). Checks that the text landed and returns `verified` plus `method` (`insertText`, `keyEvents`, or `execCommand`). Optional submit. |
 | `key` | Key chord such as `cmd+a`. |
 | `scroll` | By ref or coordinates, direction and amount. |
 | `read_page` | Compact accessibility tree with `ref_N` ids. |
-| `find` | Fuzzy match on role, name, text, placeholder, or label. No model inside. Returns refs. |
+| `find` | Natural-language fuzzy match on role, name, text, placeholder, or label. Stopwords, role words, synonyms, ordinals, and position words are scored locally. No model inside. Returns refs. |
 | `get_page_text` | Main text, truncated, with a `next` cursor. |
 | `form_input` | Set, check, or select by ref. Fires `input` and `change`. |
 | `eval_js` | `Runtime.evaluate` in the page. Off by default on sensitive sites. |
 | `console` | Per-tab console ring buffer. Optional regex `pattern`. |
 | `network` | Recent requests (url, method, status, type, timing). Bodies only when asked, size-capped. |
 | `wait_for` | Text, selector, ref, URL match, or network idle, with a timeout. |
-| `file_upload` | Set local paths on a file input. The daemon rejects paths outside allowed directories. |
+| `file_upload` | Set local paths on a file input by `ref` or CSS `selector`. Hidden and zero-size inputs count, and a native file chooser is accepted. The daemon rejects paths outside allowed directories. |
 | `upload_image` | Paste or drop an image from a path or a stored handle. |
 | `resize_window` | Resize the browser window. |
-| `gif_record` | Start, stop, or export. Frames on each action plus before/after. Export writes `~/Downloads/tabpilot/`. |
+| `gif_record` | Start, stop, or export. Export options: `showClicks` and `showLabels` (default true), `quality` (`low` / `medium` / `high`, or 1–30; default `medium`), `fps` or `delayMs` (`delayMs` wins), `maxWidth`, and `filename`. Frames on each action plus before/after. Action captions redact password typing as `type "(password)"`. Export writes `~/Downloads/tabpilot/`. |
 | `batch` | Run a list of the calls above in one round-trip. Stops at the first error. |
 | `list_browsers` | Connected browser profiles with their stable `browserId` and optional `browserAlias`. |
 | `select_browser` | Pin this session to one profile by alias or exact `browserId`. An explicit `browserId` wins if both are given. Unpinned sessions use the most recently registered connected profile, then any connected profile. |
+| `switch_browser` | Pin a profile now, or wait until it connects. Optional `browserId`, `browserAlias`, and `timeoutMs` (default 60s, max 300s). No id or alias waits for a profile that was not connected when the call started. |
 | `dialog` | Read, accept, or dismiss a JavaScript dialog so `alert()` cannot wedge the session. |
 | `fetch_handle` | Daemon-local. Fetch a large result stored under a handle. Not sent to the extension. |
 

@@ -10,6 +10,7 @@ import {
   EventMessageSchema,
   FetchHandleInputSchema,
   FileUploadInputSchema,
+  FileUploadOutputSchema,
   FormInputInputSchema,
   HelloAckMessageSchema,
   HelloMessageSchema,
@@ -159,6 +160,21 @@ describe('wire messages', () => {
     expect(
       HelloAckMessageSchema.safeParse({ type: 'hello_ack', protocolVersion: 2 }).success,
     ).toBe(false);
+    expect(
+      HelloAckMessageSchema.safeParse({
+        type: 'hello_ack',
+        protocolVersion: 1,
+        daemonVersion: '0.2.0',
+        startedAt: 1_700_000_000_000,
+      }).success,
+    ).toBe(true);
+    expect(
+      HelloAckMessageSchema.safeParse({
+        type: 'hello_ack',
+        protocolVersion: 1,
+        daemonVersion: '',
+      }).success,
+    ).toBe(false);
   });
 
   it('validates tool_call envelopes and their args', () => {
@@ -265,6 +281,7 @@ describe('wire messages', () => {
       'session_update',
       'audit',
       'browser_list',
+      'browser_wait',
       'approval_pending',
     ]) {
       expect(EventMessageSchema.safeParse({ type: 'event', event, payload: {} }).success).toBe(
@@ -307,6 +324,8 @@ describe('wire messages', () => {
       { type: 'event', event: 'kill_switch', payload: { active: true } },
       { type: 'ping', id: 'p1', ts: 1 },
       { type: 'pong', id: 'p1', ts: 1 },
+      { type: 'shutdown', id: 'sd1' },
+      { type: 'shutdown_ack', id: 'sd1' },
     ];
     for (const sample of samples) {
       expect(WireMessageSchema.safeParse(sample).success).toBe(true);
@@ -452,7 +471,14 @@ describe('tool schemas', () => {
     expect(
       FileUploadInputSchema.safeParse({ ref: 'ref_1', paths: ['/tmp/a.txt'] }).success,
     ).toBe(true);
+    expect(
+      FileUploadInputSchema.safeParse({ selector: 'input[type=file]', paths: ['/tmp/a.txt'] })
+        .success,
+    ).toBe(true);
+    expect(FileUploadInputSchema.safeParse({ paths: ['/tmp/a.txt'] }).success).toBe(false);
     expect(FileUploadInputSchema.safeParse({ ref: 'ref_1', paths: [] }).success).toBe(false);
+    expect(FileUploadOutputSchema.safeParse({ uploaded: true, via: 'nearby' }).success).toBe(true);
+    expect(FileUploadOutputSchema.safeParse({ uploaded: true }).success).toBe(false);
 
     expect(UploadImageInputSchema.safeParse({ path: '/tmp/a.png' }).success).toBe(true);
     expect(UploadImageInputSchema.safeParse({ handle: 'hdl_1' }).success).toBe(true);

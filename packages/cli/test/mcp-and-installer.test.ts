@@ -358,6 +358,12 @@ describe('CLI argument parsing', () => {
       tool: 'file_upload',
       args: { ref: 'ref_2', paths: ['a.txt', 'b.txt'] },
     });
+    expect(
+      parseCliToolArgs('file_upload', ['--selector', 'input[type=file]', 'ref_2', 'a.txt']),
+    ).toMatchObject({
+      tool: 'file_upload',
+      args: { selector: 'input[type=file]', ref: 'ref_2', paths: ['a.txt'] },
+    });
 
     expect(() => parseCliToolArgs('click', ['--nope'])).toThrow(/unknown option/);
     expect(() => parseCliToolArgs('does_not_exist', [])).toThrow(/unknown tool/);

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 /**
  * Side panel IPC matches `src/background/index.ts`:
  * get_state, resolve_approval, toggle_kill_switch, pin_session, end_session,
- * update_settings, panel_visible, plus broadcasts tabpilot_state,
+ * update_settings, panel_visible, share_tab, plus broadcasts tabpilot_state,
  * approval_pending and approval_resolved.
  */
 
@@ -46,6 +46,14 @@ interface PendingApproval {
   createdAt: number;
 }
 
+interface ActiveTabState {
+  tabId?: number;
+  url?: string;
+  title?: string;
+  shareable: boolean;
+  reason?: string;
+}
+
 interface PanelState {
   killSwitchActive: boolean;
   yoloMode: boolean;
@@ -54,6 +62,7 @@ interface PanelState {
   sessions: SessionSummary[];
   pendingApprovals: PendingApproval[];
   attachedTabs: number[];
+  activeTab: ActiveTabState;
 }
 
 interface BrowserIdentityState {
@@ -88,6 +97,7 @@ const EMPTY_STATE: PanelState = {
   sessions: [],
   pendingApprovals: [],
   attachedTabs: [],
+  activeTab: { shareable: false, reason: 'No focused tab' },
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -290,6 +300,24 @@ function parseState(value: unknown): PanelState {
     attachedTabs: Array.isArray(value['attachedTabs'])
       ? value['attachedTabs'].filter((entry): entry is number => typeof entry === 'number')
       : [],
+    activeTab: parseActiveTab(value['activeTab']),
+  };
+}
+
+function parseActiveTab(value: unknown): ActiveTabState {
+  if (!isRecord(value)) {
+    return { shareable: false, reason: 'No focused tab' };
+  }
+  const tabId = asNumber(value['tabId']);
+  const url = asString(value['url']);
+  const title = asString(value['title']);
+  const reason = asString(value['reason']);
+  return {
+    shareable: asBoolean(value['shareable']) ?? false,
+    ...(tabId === undefined ? {} : { tabId }),
+    ...(url === undefined ? {} : { url }),
+    ...(title === undefined ? {} : { title }),
+    ...(reason === undefined ? {} : { reason }),
   };
 }
 
@@ -339,6 +367,48 @@ let activitySeq = 0;
 function nextActivityId(): string {
   activitySeq += 1;
   return `act_${activitySeq}`;
+}
+
+function ShareTab(props: { state: PanelState; onShare: (sessionId: string) => void }) {
+  const active = props.state.activeTab;
+  const sessions = props.state.sessions;
+  const blocked = active.shareable !== true;
+  const idle = sessions.length === 0;
+  const disabled = blocked || idle;
+  let hint = 'Choose a session';
+  if (blocked) {
+    hint = active.reason ?? 'This tab cannot be shared';
+  } else if (idle) {
+    hint = 'No active session';
+  }
+  const page = active.title !== undefined && active.title !== '' ? active.title : active.url;
+  return (
+    <article class="card share-card">
+      <h3>Share this tab</h3>
+      <label>
+        Share this tab with…
+        <select
+          aria-label="Share this tab with…"
+          disabled={disabled}
+          value=""
+          onChange={(event) => {
+            const sessionId = event.currentTarget.value;
+            if (sessionId !== '') {
+              props.onShare(sessionId);
+            }
+          }}
+        >
+          <option value="">{hint}</option>
+          {sessions.map((session) => (
+            <option key={session.sessionId} value={session.sessionId}>
+              {session.label} · {session.agentName}
+            </option>
+          ))}
+        </select>
+      </label>
+      {page === undefined ? null : <p class="meta origin" title={active.url}>{page}</p>}
+    </article>
+  );
 }
 
 export function App() {
@@ -581,6 +651,26 @@ export function App() {
     void refresh();
   };
 
+  const share = async (sessionId: string): Promise<void> => {
+    const tabId = state.activeTab.tabId;
+    const response = await send({
+      type: 'share_tab',
+      sessionId,
+      ...(tabId === undefined ? {} : { tabId }),
+    });
+    if (fail(response, 'Could not share this tab')) {
+      return;
+    }
+    const session = state.sessions.find((entry) => entry.sessionId === sessionId);
+    pushActivity({
+      agent: session?.agentName ?? 'You',
+      tool: 'share_tab',
+      origin: state.activeTab.url ?? '',
+      status: 'ok',
+    });
+    void refresh();
+  };
+
   const collapse = async (sessionId: string): Promise<void> => {
     const response = await send({ type: 'end_session', sessionId });
     if (fail(response, 'Could not collapse the session')) {
@@ -782,6 +872,7 @@ export function App() {
 
       {tab === 'sessions' ? (
         <section class="panel" role="tabpanel" id="panel-sessions" aria-labelledby="tab-sessions">
+          <ShareTab state={state} onShare={(sessionId) => { void share(sessionId); }} />
           {state.sessions.length === 0 ? (
             <div class="empty-state"><div class="empty-icon" aria-hidden="true">⌘</div><strong>No active sessions</strong><p>Start one with <code>tabpilot tabs_create</code></p></div>
           ) : state.sessions.map((session) => (

@@ -29,6 +29,7 @@ import {
   runUninstall,
 } from './installer.js';
 import { runMcpServer } from './mcp.js';
+import { CLI_VERSION } from './version.js';
 
 export * from './paths.js';
 export * from './audit.js';
@@ -41,7 +42,7 @@ export * from './mcp.js';
 export * from './cli-tools.js';
 export * from './installer.js';
 
-export const VERSION = '0.2.0';
+export const VERSION = CLI_VERSION;
 
 const HELP = `tabpilot ${VERSION} — browser control for every coding agent
 
@@ -51,7 +52,7 @@ this CLI. Agents run \`tabpilot <tool>\` directly. No MCP config is required.
 Usage:
   tabpilot <tool> [args]        drive the browser (primary)
   tabpilot install [options]    install the binary, native hosts and the skill
-  tabpilot doctor               check Skill + CLI and ping the browser
+  tabpilot doctor [--restart]  check Skill + CLI, compare daemon version, ping the browser
   tabpilot uninstall [options]  remove the integration (keeps the binary)
   tabpilot fetch <handle>       fetch a large result stored by the daemon
   tabpilot daemon               run the local broker in the foreground
@@ -70,6 +71,8 @@ Tool options:
 
 list_browsers prints each connected profile's browserId and optional browserAlias;
 --browser accepts either. A pinned session never falls back to another profile.
+switch_browser pins a connected profile immediately, or waits until that profile
+connects. With no id or alias it waits for a new profile.
 
 Install options:
   --mcp              also register tabpilot in each agent's MCP config
@@ -146,6 +149,9 @@ function parseInstallFlags(argv: readonly string[]): InstallerOptions {
         }
         break;
       }
+      case '--restart':
+        options.restartDaemon = true;
+        break;
       case '--bin': {
         const bin = value();
         if (bin !== undefined) {
@@ -235,7 +241,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     case 'doctor': {
       if (wantsHelp(rest)) {
-        process.stdout.write('Usage: tabpilot doctor [--home <dir>] [--yes]\n');
+        process.stdout.write(
+          'Usage: tabpilot doctor [--home <dir>] [--yes] [--restart]\n' +
+            'Prints the CLI version and the daemon version. --restart shuts down a stale\n' +
+            'broker and starts the current build.\n',
+        );
         return 0;
       }
       const report = await runDoctor(parseInstallFlags(rest));

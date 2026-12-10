@@ -14,7 +14,16 @@
  * under Vitest without a browser.
  */
 
-import { encodeGif, type GifFrame } from './gif-encoder';
+import {
+  assignGifActions,
+  drawGifOverlays,
+  encodeGif,
+  gifActionScale,
+  gifScaledSize,
+  resolveGifFrameDelayMs,
+  type GifFrame,
+  type GifOverlayAction,
+} from './gif-encoder';
 
 const DEFAULT_MAX_WIDTH = 1280;
 const JPEG_QUALITY = 0.7;
@@ -23,6 +32,13 @@ const DEFAULT_FRAME_DELAY_MS = 100;
 interface GifSession {
   recording: boolean;
   frames: GifFrame[];
+  actions: GifOverlayAction[];
+  showClicks: boolean;
+  showLabels: boolean;
+  quality: number | 'low' | 'medium' | 'high';
+  maxWidth: number;
+  fps?: number;
+  delayMs?: number;
 }
 
 const sessions = new Map<number, GifSession>();
@@ -38,6 +54,10 @@ function asString(value: unknown): string | undefined {
 
 function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
 }
 
 function errorMessage(cause: unknown): string {
@@ -173,8 +193,9 @@ async function frameFromRgba(
   width: number,
   height: number,
   delayMs: number,
+  maxWidth: number,
 ): Promise<GifFrame> {
-  const size = scaledSize(width, height, DEFAULT_MAX_WIDTH);
+  const size = scaledSize(width, height, maxWidth);
   const surface = createSurface(size.width, size.height);
   const source = new Uint8ClampedArray(rgba.byteLength);
   source.set(rgba);
@@ -198,10 +219,14 @@ async function frameFromRgba(
   return { width: size.width, height: size.height, rgba: image.data, delayMs };
 }
 
-async function frameFromEncodedImage(dataBase64: string, delayMs: number): Promise<GifFrame> {
+async function frameFromEncodedImage(
+  dataBase64: string,
+  delayMs: number,
+  maxWidth: number,
+): Promise<GifFrame> {
   const bitmap = await bitmapFromBase64(dataBase64);
   try {
-    const size = scaledSize(bitmap.width, bitmap.height, DEFAULT_MAX_WIDTH);
+    const size = scaledSize(bitmap.width, bitmap.height, maxWidth);
     const surface = createSurface(size.width, size.height);
     surface.context.drawImage(bitmap, 0, 0, size.width, size.height);
     const image = surface.context.getImageData(0, 0, size.width, size.height);
@@ -220,23 +245,179 @@ function sessionFor(tabId: number): GifSession | undefined {
   return sessions.get(tabId);
 }
 
-async function readFrame(message: Record<string, unknown>): Promise<GifFrame> {
+const ACTION_KINDS = new Set(['click', 'hover', 'drag', 'type', 'key', 'scroll', 'navigate']);
+
+function readGifAction(value: unknown): GifOverlayAction | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const kind = asString(value['kind']);
+  const label = asString(value['label']);
+  if (kind === undefined || !ACTION_KINDS.has(kind) || label === undefined) {
+    return undefined;
+  }
+  return {
+    kind,
+    x: asNumber(value['x']) ?? 0,
+    y: asNumber(value['y']) ?? 0,
+    label: Array.from(label).slice(0, 40).join(''),
+  };
+}
+
+function readGifActions(value: unknown): GifOverlayAction[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const actions: GifOverlayAction[] = [];
+  for (const entry of value) {
+    const action = readGifAction(entry);
+    if (action !== undefined) {
+      actions.push(action);
+    }
+  }
+  return actions;
+}
+
+function readQuality(value: unknown): number | 'low' | 'medium' | 'high' | undefined {
+  if (value === 'low' || value === 'medium' || value === 'high') {
+    return value;
+  }
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 30) {
+    return value;
+  }
+  if (typeof value === 'string' && /^(?:[1-9]|[12]\d|30)$/.test(value.trim())) {
+    return Number(value.trim());
+  }
+  return undefined;
+}
+
+function blankSession(): GifSession {
+  return {
+    recording: false,
+    frames: [],
+    actions: [],
+    showClicks: true,
+    showLabels: true,
+    quality: 'medium',
+    maxWidth: DEFAULT_MAX_WIDTH,
+  };
+}
+
+function applySessionOptions(session: GifSession, message: Record<string, unknown>): void {
+  const showClicks = asBoolean(message['showClicks']);
+  if (showClicks !== undefined) {
+    session.showClicks = showClicks;
+  }
+  const showLabels = asBoolean(message['showLabels']);
+  if (showLabels !== undefined) {
+    session.showLabels = showLabels;
+  }
+  const quality = readQuality(message['quality']);
+  if (quality !== undefined) {
+    session.quality = quality;
+  }
+  const maxWidth = asNumber(message['maxWidth']);
+  if (maxWidth !== undefined && maxWidth > 0) {
+    session.maxWidth = Math.min(4096, Math.round(maxWidth));
+  }
+  const fps = asNumber(message['fps']);
+  if (fps !== undefined && fps > 0) {
+    session.fps = fps;
+  }
+  const delayMs = asNumber(message['delayMs']);
+  if (delayMs !== undefined && delayMs > 0) {
+    session.delayMs = delayMs;
+  }
+}
+
+async function readFrame(message: Record<string, unknown>, maxWidth: number): Promise<GifFrame> {
   const delayMs = asNumber(message['delayMs']) ?? DEFAULT_FRAME_DELAY_MS;
   const rgbaBase64 = asString(message['rgbaBase64']);
   const width = asNumber(message['width']);
   const height = asNumber(message['height']);
+  let frame: GifFrame;
   if (rgbaBase64 !== undefined && width !== undefined && height !== undefined) {
-    return frameFromRgba(base64ToBytes(rgbaBase64), width, height, delayMs);
+    frame = await frameFromRgba(base64ToBytes(rgbaBase64), width, height, delayMs, maxWidth);
+  } else {
+    const dataBase64 = asString(message['dataBase64']);
+    if (dataBase64 === undefined) {
+      throw new Error('frame requires rgbaBase64 with width and height, or dataBase64');
+    }
+    frame = await frameFromEncodedImage(dataBase64, delayMs, maxWidth);
   }
-  const dataBase64 = asString(message['dataBase64']);
-  if (dataBase64 !== undefined) {
-    return frameFromEncodedImage(dataBase64, delayMs);
+  const cssWidth = asNumber(message['cssWidth']);
+  const cssHeight = asNumber(message['cssHeight']);
+  if (cssWidth !== undefined && cssWidth > 0) {
+    frame.cssWidth = cssWidth;
   }
-  throw new Error('frame requires rgbaBase64 with width and height, or dataBase64');
+  if (cssHeight !== undefined && cssHeight > 0) {
+    frame.cssHeight = cssHeight;
+  }
+  const action = readGifAction(message['gifAction']);
+  if (action !== undefined) {
+    frame.action = action;
+  }
+  return frame;
+}
+
+async function rescaleFrame(frame: GifFrame, maxWidth: number): Promise<GifFrame> {
+  const size = gifScaledSize(frame.width, frame.height, maxWidth);
+  if (size.width === frame.width && size.height === frame.height) {
+    return frame;
+  }
+  if (typeof ImageData === 'undefined') {
+    return frame;
+  }
+  const source = createSurface(frame.width, frame.height);
+  const pixels = new Uint8ClampedArray(frame.rgba.subarray(0, frame.width * frame.height * 4));
+  source.context.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0);
+  const surface = createSurface(size.width, size.height);
+  surface.context.drawImage(
+    source.context.canvas,
+    0,
+    0,
+    frame.width,
+    frame.height,
+    0,
+    0,
+    size.width,
+    size.height,
+  );
+  const image = surface.context.getImageData(0, 0, size.width, size.height);
+  return { ...frame, width: size.width, height: size.height, rgba: image.data };
+}
+
+async function paintFrame(
+  frame: GifFrame,
+  options: { showClicks: boolean; showLabels: boolean },
+): Promise<GifFrame> {
+  if (frame.action === undefined || (!options.showClicks && !options.showLabels)) {
+    return frame;
+  }
+  if (typeof ImageData === 'undefined') {
+    return frame;
+  }
+  const surface = createSurface(frame.width, frame.height);
+  const pixels = new Uint8ClampedArray(frame.rgba.subarray(0, frame.width * frame.height * 4));
+  surface.context.putImageData(new ImageData(pixels, frame.width, frame.height), 0, 0);
+  drawGifOverlays(surface.context, frame.width, frame.height, frame.action, {
+    showClicks: options.showClicks,
+    showLabels: options.showLabels,
+    scale: gifActionScale(frame),
+  });
+  const image = surface.context.getImageData(0, 0, frame.width, frame.height);
+  return { ...frame, rgba: image.data };
 }
 
 function hasFramePayload(message: Record<string, unknown>): boolean {
   return asString(message['rgbaBase64']) !== undefined || asString(message['dataBase64']) !== undefined;
+}
+
+function rememberAction(session: GifSession, message: Record<string, unknown>): void {
+  const action = readGifAction(message['gifAction']);
+  if (action !== undefined) {
+    session.actions.push(action);
+  }
 }
 
 async function handleGif(message: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -244,10 +425,13 @@ async function handleGif(message: Record<string, unknown>): Promise<Record<strin
   const tabId = tabIdOf(message);
 
   if (action === 'start') {
-    const session: GifSession = { recording: true, frames: [] };
+    const session = blankSession();
+    session.recording = true;
+    applySessionOptions(session, message);
     if (hasFramePayload(message)) {
-      session.frames.push(await readFrame(message));
+      session.frames.push(await readFrame(message, session.maxWidth));
     }
+    rememberAction(session, message);
     sessions.set(tabId, session);
     return { ok: true, recording: true, tabId, frames: session.frames.length };
   }
@@ -257,31 +441,56 @@ async function handleGif(message: Record<string, unknown>): Promise<Record<strin
     if (session === undefined || !session.recording) {
       return { ok: false, error: 'gif recording has not been started' };
     }
-    session.frames.push(await readFrame(message));
+    if (hasFramePayload(message)) {
+      session.frames.push(await readFrame(message, session.maxWidth));
+    }
+    rememberAction(session, message);
+    if (!hasFramePayload(message) && readGifAction(message['gifAction']) === undefined) {
+      return { ok: false, error: 'frame requires rgbaBase64 with width and height, or dataBase64' };
+    }
     return { ok: true, recording: true, tabId, frames: session.frames.length };
   }
 
   if (action === 'stop') {
-    const session = sessionFor(tabId) ?? { recording: false, frames: [] };
+    const session = sessionFor(tabId) ?? blankSession();
+    applySessionOptions(session, message);
     if (hasFramePayload(message)) {
-      session.frames.push(await readFrame(message));
+      session.frames.push(await readFrame(message, session.maxWidth));
     }
+    rememberAction(session, message);
     session.recording = false;
     sessions.set(tabId, session);
     return { ok: true, recording: false, tabId, frames: session.frames.length };
   }
 
   if (action === 'export') {
-    const session = sessionFor(tabId);
-    const frames = session?.frames ?? [];
-    if (frames.length === 0) {
+    const session = sessionFor(tabId) ?? blankSession();
+    applySessionOptions(session, message);
+    const incoming = readGifActions(message['actions']);
+    const actions = incoming.length > 0 ? incoming : session.actions;
+    if (session.frames.length === 0) {
       return { ok: false, error: 'no frames to export — start recording and add frames first' };
     }
-    const bytes = encodeGif(frames);
-    const dataBase64 = bytesToBase64(bytes);
-    if (session !== undefined) {
-      session.recording = false;
+    const delayMs = resolveGifFrameDelayMs({
+      fps: session.fps,
+      delayMs: session.delayMs,
+      fallback: DEFAULT_FRAME_DELAY_MS,
+    });
+    let frames = assignGifActions(session.frames, actions);
+    const painted: GifFrame[] = [];
+    for (const frame of frames) {
+      const scaled = await rescaleFrame(frame, session.maxWidth);
+      const withOverlay = await paintFrame(scaled, {
+        showClicks: session.showClicks,
+        showLabels: session.showLabels,
+      });
+      painted.push({ ...withOverlay, delayMs });
     }
+    frames = painted;
+    const bytes = encodeGif(frames, { quality: session.quality });
+    const dataBase64 = bytesToBase64(bytes);
+    session.recording = false;
+    sessions.set(tabId, session);
     return {
       ok: true,
       recording: false,

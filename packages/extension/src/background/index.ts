@@ -8,7 +8,8 @@
  * - `ToolDispatcher` executes the call against CDP, tab groups and approvals
  * - `chrome.commands` — `toggle-sidepanel`, `stop-all-agents`
  * - `chrome.runtime.onMessage` — get state, resolve an approval, toggle the
- *   kill switch, pin a session, update settings, update the browser alias
+ *   kill switch, pin a session, share the current tab, update settings,
+ *   update the browser alias
  *
  * Every Chrome API access is guarded, so importing this module in Node/Vitest
  * is a no-op until `createBackgroundRuntime` is called explicitly.
@@ -23,7 +24,11 @@ import {
   BrowserIdentityStore,
   type BrowserIdentitySnapshot,
 } from './profile.js';
-import { TabGroupManager, type SessionSummary } from './tab-groups.js';
+import {
+  TabGroupManager,
+  type ActiveTabShare,
+  type SessionSummary,
+} from './tab-groups.js';
 import { ToolDispatcher } from './tools.js';
 
 export const TOGGLE_SIDEPANEL_COMMAND = 'toggle-sidepanel';
@@ -41,6 +46,8 @@ export interface BackgroundState {
   sessions: SessionSummary[];
   pendingApprovals: ReturnType<ApprovalManager['listPending']>;
   attachedTabs: number[];
+  /** Focused tab of the last-focused normal window, and whether it can be shared. */
+  activeTab: ActiveTabShare;
 }
 
 export interface BackgroundRuntime {
@@ -275,6 +282,7 @@ export function createBackgroundRuntime(
       sessions: tabGroups.listSessions(),
       pendingApprovals: approvals.listPending(),
       attachedTabs: cdp.attachedTabIds(),
+      activeTab: await tabGroups.activeTabShare(),
     };
   };
 
@@ -397,6 +405,27 @@ export function createBackgroundRuntime(
       case 'panel_visible': {
         approvals.setPanelOpen(asBoolean(message['visible']) ?? true);
         return Promise.resolve({ ok: true });
+      }
+
+      case 'share_tab': {
+        // The user picked the session in the side panel, so this skips the
+        // adopt approval an agent-initiated `tabs_adopt` still requires.
+        const sessionId = asString(message['sessionId']);
+        if (sessionId === undefined || sessionId.trim() === '') {
+          return Promise.resolve({ ok: false, error: 'sessionId is required' });
+        }
+        const rawTabId = message['tabId'];
+        let tabId: number | undefined;
+        if (rawTabId !== undefined) {
+          if (typeof rawTabId !== 'number' || !Number.isInteger(rawTabId) || rawTabId < 0) {
+            return Promise.resolve({ ok: false, error: 'tabId must be a non-negative integer' });
+          }
+          tabId = rawTabId;
+        }
+        return tabGroups
+          .shareTab(sessionId, tabId)
+          .then((result) => ({ ok: true, ...result }))
+          .catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
       }
 
       default:

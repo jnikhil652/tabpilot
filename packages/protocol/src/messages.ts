@@ -27,6 +27,25 @@ export const HelloAckMessageSchema = z.object({
   tabGroupLabel: z.string().optional(),
   tabGroupColor: z.string().optional(),
   killSwitchActive: z.boolean().optional(),
+  /**
+   * Package version of the answering daemon. Optional so a broker from before
+   * this field still parses; clients treat a missing value as stale.
+   */
+  daemonVersion: z.string().min(1).optional(),
+  /** Unix ms when that daemon process started. */
+  startedAt: z.number().int().nonnegative().optional(),
+});
+
+/** Local client → daemon. Asks the broker to exit so a newer build can bind the socket. */
+export const ShutdownMessageSchema = z.object({
+  type: z.literal('shutdown'),
+  id: z.string().min(1).optional(),
+});
+
+/** Daemon → client, sent before the process closes the socket and exits. */
+export const ShutdownAckMessageSchema = z.object({
+  type: z.literal('shutdown_ack'),
+  id: z.string().min(1).optional(),
 });
 
 /**
@@ -107,6 +126,7 @@ export const EventMessageSchema = z.object({
     'session_update',
     'audit',
     'browser_list',
+    'browser_wait',
     'approval_pending',
   ]),
   payload: z.unknown(),
@@ -128,6 +148,8 @@ export const WireMessageSchema = z
   .discriminatedUnion('type', [
     HelloMessageSchema,
     HelloAckMessageSchema,
+    ShutdownMessageSchema,
+    ShutdownAckMessageSchema,
     ToolCallMessageBaseSchema,
     ToolResultMessageSchema,
     ApprovalRequestMessageSchema,
@@ -144,6 +166,8 @@ export const WireMessageSchema = z
 
 export type HelloMessage = z.infer<typeof HelloMessageSchema>;
 export type HelloAckMessage = z.infer<typeof HelloAckMessageSchema>;
+export type ShutdownMessage = z.infer<typeof ShutdownMessageSchema>;
+export type ShutdownAckMessage = z.infer<typeof ShutdownAckMessageSchema>;
 export type ToolCallMessage = z.infer<typeof ToolCallMessageBaseSchema>;
 export type ToolResultMessage = z.infer<typeof ToolResultMessageSchema>;
 export type ToolResultMeta = z.infer<typeof ToolResultMetaSchema>;

@@ -26,6 +26,7 @@ import {
   isUrlBlocked,
   NdjsonDecoder,
   PROTOCOL_VERSION,
+  SWITCH_BROWSER_DEFAULT_TIMEOUT_MS,
   type TabPilotError,
   TabPilotErrorCode,
   TOOL_INPUT_SCHEMAS,
@@ -33,6 +34,11 @@ import {
 } from '@tabpilot/protocol';
 
 import { AuditLogger, type AuditStatus } from './audit.js';
+import {
+  daemonSocketError,
+  isDaemonSocketPermissionErrno,
+  probeDaemonSocket,
+} from './client.js';
 import { getAuditDir, getPayloadsDir, getPidPath, getSocketPath, ensurePrivateDir } from './paths.js';
 import { PayloadStore } from './payload-store.js';
 import {
@@ -40,6 +46,7 @@ import {
   deriveBrowserId,
   SessionManager,
 } from './sessions.js';
+import { CLI_VERSION } from './version.js';
 
 export type KillSwitchReason = 'hotkey' | 'panel' | 'resume';
 export type ApprovalDecision = ApprovalResponseMessage['decision'];
@@ -67,6 +74,21 @@ export interface DaemonOptions {
   blockedUrlPatterns?: string[];
   /** How long to wait for a browser's `tool_result`. Default 120 s. */
   toolTimeoutMs?: number;
+  /**
+   * Version reported in `hello_ack`. Defaults to this build's package version.
+   * Tests pass an older string to simulate a broker left over from an upgrade.
+   */
+  version?: string;
+  /** Omit `daemonVersion` so clients see a pre-0.2 broker. `startedAt` is omitted too. */
+  omitDaemonVersion?: boolean;
+  /** Unix ms reported as `startedAt`. Defaults to when this object was constructed. */
+  startedAt?: number;
+  /**
+   * One-line status while `switch_browser` is waiting for a profile.
+   * Defaults to stderr. A spawned daemon's stdio is ignored; the client also
+   * prints the same line when it receives the `browser_wait` event.
+   */
+  notice?: (text: string) => void;
 }
 
 interface Peer {
@@ -151,7 +173,28 @@ function parseToolError(value: unknown): TabPilotError {
   );
 }
 
-type EventName = 'kill_switch' | 'session_update' | 'audit' | 'browser_list' | 'approval_pending';
+type EventName =
+  | 'kill_switch'
+  | 'session_update'
+  | 'audit'
+  | 'browser_list'
+  | 'browser_wait'
+  | 'approval_pending';
+
+/** The stderr line `switch_browser` prints while it waits for Chrome. */
+export function switchBrowserWaitNotice(selector: string | undefined): string {
+  if (selector === undefined) {
+    return 'waiting for a new Chrome profile to connect — open it with the TabPilot extension enabled';
+  }
+  return `waiting for Chrome profile ${selector} to connect — open it with the TabPilot extension enabled`;
+}
+
+interface BrowserWaiter {
+  peer: Peer;
+  timer: NodeJS.Timeout;
+  resolve: (payload: ToolResultPayload) => void;
+  check: () => ToolResultPayload | undefined;
+}
 
 export class TabPilotDaemon {
   readonly socketPath: string;
@@ -169,7 +212,14 @@ export class TabPilotDaemon {
   private readonly inFlight = new Map<string, CallRecord>();
   private readonly pendingHostCalls = new Map<string, PendingHostCall>();
   private readonly approvalWaiters = new Map<string, (decision: ApprovalDecision) => void>();
+  private readonly browserWaiters: BrowserWaiter[] = [];
+  private readonly notice: (text: string) => void;
+  private readonly version: string;
+  private readonly omitDaemonVersion: boolean;
+  private readonly startedAt: number;
   private server?: net.Server;
+  /** True only after this process successfully bound `socketPath`. */
+  private socketBound = false;
   private killSwitch = false;
   private stopped = false;
 
@@ -179,6 +229,11 @@ export class TabPilotDaemon {
     this.maxInlineBytes = options.maxInlineBytes ?? 32_768;
     this.toolTimeoutMs = options.toolTimeoutMs ?? 120_000;
     this.blockedUrlPatterns = options.blockedUrlPatterns ?? [];
+    this.version = options.version ?? CLI_VERSION;
+    this.omitDaemonVersion = options.omitDaemonVersion ?? false;
+    this.startedAt = options.startedAt ?? Date.now();
+    this.notice =
+      options.notice ?? ((text: string): void => void process.stderr.write(text));
 
     this.audit = new AuditLogger({
       dir: options.auditDir ?? getAuditDir(),
@@ -233,6 +288,7 @@ export class TabPilotDaemon {
       server.listen(this.socketPath);
     });
 
+    this.socketBound = true;
     fs.chmodSync(this.socketPath, 0o600);
     fs.writeFileSync(this.pidPath, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600 });
     fs.chmodSync(this.pidPath, 0o600);
@@ -244,6 +300,13 @@ export class TabPilotDaemon {
       return;
     }
     this.stopped = true;
+    this.cancelBrowserWaiters({
+      ok: false,
+      error: createToolError(
+        TabPilotErrorCode.INTERNAL_ERROR,
+        'daemon is shutting down — retry the call',
+      ),
+    });
 
     for (const call of this.inFlight.values()) {
       this.finishCall(call, {
@@ -288,7 +351,10 @@ export class TabPilotDaemon {
       });
     }
 
-    fs.rmSync(this.socketPath, { force: true });
+    if (this.socketBound) {
+      fs.rmSync(this.socketPath, { force: true });
+    }
+    this.socketBound = false;
     fs.rmSync(this.pidPath, { force: true });
   }
 
@@ -305,6 +371,8 @@ export class TabPilotDaemon {
     if (!active) {
       return;
     }
+
+    this.cancelBrowserWaiters(this.killSwitchPayload());
 
     for (const call of this.inFlight.values()) {
       this.finishCall(call, {
@@ -426,6 +494,9 @@ export class TabPilotDaemon {
         break;
       case 'pong':
         break;
+      case 'shutdown':
+        this.handleShutdown(peer, message);
+        break;
       default: {
         const id = typeof message['id'] === 'string' ? message['id'] : undefined;
         if (id !== undefined) {
@@ -489,6 +560,7 @@ export class TabPilotDaemon {
       tabGroupLabel: session.tabGroupLabel,
       tabGroupColor: session.tabGroupColor,
       killSwitchActive: this.killSwitch,
+      ...this.daemonIdentity(),
     };
     const activeBrowser = this.sessions.getActiveBrowser(session.sessionId);
     if (activeBrowser !== undefined) {
@@ -540,6 +612,7 @@ export class TabPilotDaemon {
       // A repeated hello may rename an alias; it must not steal focus.
       focused: !sameRegistration,
     });
+    this.notifyBrowserWaiters();
 
     this.send(peer, {
       v: PROTOCOL_VERSION,
@@ -548,7 +621,55 @@ export class TabPilotDaemon {
       protocolVersion: PROTOCOL_VERSION,
       browserId,
       killSwitchActive: this.killSwitch,
+      ...this.daemonIdentity(),
     });
+  }
+
+  /** Fields a pre-0.2 broker did not send. Missing `daemonVersion` means stale. */
+  private daemonIdentity(): Record<string, unknown> {
+    if (this.omitDaemonVersion) {
+      return {};
+    }
+    return {
+      daemonVersion: this.version,
+      startedAt: this.startedAt,
+    };
+  }
+
+  /**
+   * Exit so a newer build can take the socket. Only a client on this machine
+   * may ask; host connections and non-local sockets are refused.
+   */
+  private handleShutdown(peer: Peer, raw: Record<string, unknown>): void {
+    const id = typeof raw['id'] === 'string' && raw['id'] !== '' ? raw['id'] : randomUUID();
+    if (peer.role !== 'client' || !isLocalPeerSocket(peer.socket)) {
+      this.send(peer, {
+        v: PROTOCOL_VERSION,
+        id,
+        type: 'tool_result',
+        sessionId: peer.sessionId ?? 'unknown',
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.INVALID_ARGS,
+          'shutdown is only accepted from a local client',
+        ),
+      });
+      return;
+    }
+
+    const ack = encodeNdjson({
+      v: PROTOCOL_VERSION,
+      id,
+      type: 'shutdown_ack',
+    });
+    const halt = (): void => {
+      void this.stop();
+    };
+    try {
+      peer.socket.end(ack, halt);
+    } catch {
+      halt();
+    }
   }
 
   private async handleToolCall(peer: Peer, raw: Record<string, unknown>): Promise<void> {
@@ -631,7 +752,10 @@ export class TabPilotDaemon {
 
     const tool = record.tool as (typeof TOOL_NAMES)[number];
     const isLocalTool =
-      tool === 'list_browsers' || tool === 'select_browser' || tool === 'fetch_handle';
+      tool === 'list_browsers' ||
+      tool === 'select_browser' ||
+      tool === 'switch_browser' ||
+      tool === 'fetch_handle';
 
     if (!isLocalTool && this.killSwitch) {
       return this.killSwitchPayload();
@@ -727,10 +851,10 @@ export class TabPilotDaemon {
   }
 
   private runLocalTool(
-    tool: 'list_browsers' | 'select_browser' | 'fetch_handle',
+    tool: 'list_browsers' | 'select_browser' | 'switch_browser' | 'fetch_handle',
     record: CallRecord,
     args: Record<string, unknown>,
-  ): ToolResultPayload {
+  ): Promise<ToolResultPayload> | ToolResultPayload {
     if (tool === 'list_browsers') {
       const browsers = this.sessions.listBrowsers().map((browser) => ({
         browserId: browser.browserId,
@@ -775,6 +899,10 @@ export class TabPilotDaemon {
       };
     }
 
+    if (tool === 'switch_browser') {
+      return this.runSwitchBrowser(record, args);
+    }
+
     const handle = args['handle'];
     if (typeof handle !== 'string' || handle === '') {
       return this.invalidArgs(tool, 'handle is required');
@@ -801,29 +929,45 @@ export class TabPilotDaemon {
   private findBrowser(
     selector: string,
   ): { browser: ConnectedBrowser } | { failure: ToolResultPayload } {
+    const looked = this.lookupBrowser(selector);
+    if (looked.kind === 'found') {
+      return { browser: looked.browser };
+    }
+    if (looked.kind === 'ambiguous') {
+      return { failure: looked.failure };
+    }
+    return { failure: this.missingBrowserPayload(selector) };
+  }
+
+  private lookupBrowser(
+    selector: string,
+  ):
+    | { kind: 'found'; browser: ConnectedBrowser }
+    | { kind: 'missing' }
+    | { kind: 'ambiguous'; failure: ToolResultPayload } {
     const browsers = this.sessions.listBrowsers();
     const exact = browsers.find((browser) => browser.browserId === selector);
     if (exact !== undefined) {
-      return { browser: exact };
+      return { kind: 'found', browser: exact };
     }
 
     const lowered = selector.toLowerCase();
     const aliasMatches = browsers.filter(
       (browser) => browser.browserAlias?.toLowerCase() === lowered,
     );
-    const candidates = aliasMatches.map((browser) => ({
-      browserId: browser.browserId,
-      ...(browser.browserAlias === undefined ? {} : { browserAlias: browser.browserAlias }),
-    }));
-
     if (aliasMatches.length === 1) {
       const browser = aliasMatches[0];
       if (browser !== undefined) {
-        return { browser };
+        return { kind: 'found', browser };
       }
     }
     if (aliasMatches.length > 1) {
+      const candidates = aliasMatches.map((browser) => ({
+        browserId: browser.browserId,
+        ...(browser.browserAlias === undefined ? {} : { browserAlias: browser.browserAlias }),
+      }));
       return {
+        kind: 'ambiguous',
         failure: {
           ok: false,
           error: createToolError(
@@ -835,25 +979,214 @@ export class TabPilotDaemon {
         },
       };
     }
+    return { kind: 'missing' };
+  }
 
+  private missingBrowserPayload(selector: string): ToolResultPayload {
+    const browsers = this.sessions.listBrowsers();
     return {
-      failure: {
-        ok: false,
-        error: createToolError(
-          TabPilotErrorCode.INVALID_ARGS,
-          `no connected browser matches "${selector}" — call list_browsers to see connected profiles`,
-          'call list_browsers, then select_browser with the exact browserId or alias',
-          {
-            available: browsers.map((browser) => ({
-              browserId: browser.browserId,
-              ...(browser.browserAlias === undefined
-                ? {}
-                : { browserAlias: browser.browserAlias }),
-            })),
-          },
-        ),
-      },
+      ok: false,
+      error: createToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        `no connected browser matches "${selector}" — call list_browsers to see connected profiles`,
+        'call list_browsers, then select_browser with the exact browserId or alias',
+        { available: this.availableBrowsers(browsers) },
+      ),
     };
+  }
+
+  private availableBrowsers(
+    browsers: readonly ConnectedBrowser[],
+  ): Array<{ browserId: string; browserAlias?: string }> {
+    return browsers.map((browser) => ({
+      browserId: browser.browserId,
+      ...(browser.browserAlias === undefined ? {} : { browserAlias: browser.browserAlias }),
+    }));
+  }
+
+  /**
+   * Pin now when the profile is already connected. Otherwise wait until a
+   * matching profile connects, or until any profile that was not connected
+   * at the start of the call connects when no selector was given.
+   * The session's tab set is left as it is; later browser tools go to the new pin.
+   */
+  private runSwitchBrowser(
+    record: CallRecord,
+    args: Record<string, unknown>,
+  ): Promise<ToolResultPayload> | ToolResultPayload {
+    const timeoutMs =
+      typeof args['timeoutMs'] === 'number'
+        ? args['timeoutMs']
+        : SWITCH_BROWSER_DEFAULT_TIMEOUT_MS;
+    const id = args['browserId'];
+    const alias = args['browserAlias'];
+    const selector =
+      typeof id === 'string' && id !== ''
+        ? id
+        : typeof alias === 'string' && alias !== ''
+          ? alias
+          : undefined;
+
+    if (selector !== undefined) {
+      const looked = this.lookupBrowser(selector);
+      if (looked.kind === 'found') {
+        return this.pinBrowserPayload(record.sessionId, looked.browser);
+      }
+      if (looked.kind === 'ambiguous') {
+        return looked.failure;
+      }
+      const started = Date.now();
+      this.announceBrowserWait(record, selector);
+      return this.waitForBrowser(
+        record,
+        timeoutMs,
+        () => {
+          const again = this.lookupBrowser(selector);
+          if (again.kind === 'missing') {
+            return undefined;
+          }
+          if (again.kind === 'ambiguous') {
+            return again.failure;
+          }
+          return this.pinBrowserPayload(record.sessionId, again.browser, Date.now() - started);
+        },
+        () => this.switchTimeoutPayload(selector),
+      );
+    }
+
+    const known = new Set(this.sessions.listBrowsers().map((browser) => browser.browserId));
+    const started = Date.now();
+    this.announceBrowserWait(record, undefined);
+    return this.waitForBrowser(
+      record,
+      timeoutMs,
+      () => {
+        const fresh = this.sessions
+          .listBrowsers()
+          .find((browser) => !known.has(browser.browserId));
+        if (fresh === undefined) {
+          return undefined;
+        }
+        return this.pinBrowserPayload(record.sessionId, fresh, Date.now() - started);
+      },
+      () => this.switchTimeoutPayload(undefined),
+    );
+  }
+
+  private pinBrowserPayload(
+    sessionId: string,
+    browser: ConnectedBrowser,
+    waitedMs?: number,
+  ): ToolResultPayload {
+    this.sessions.selectBrowser(sessionId, browser.browserId);
+    return {
+      ok: true,
+      result: {
+        browserId: browser.browserId,
+        ...(browser.browserAlias === undefined ? {} : { browserAlias: browser.browserAlias }),
+        ...(waitedMs === undefined ? {} : { waitedMs }),
+      },
+      _meta: { untrusted: false },
+    };
+  }
+
+  private switchTimeoutPayload(selector: string | undefined): ToolResultPayload {
+    const available = this.availableBrowsers(this.sessions.listBrowsers());
+    const listed =
+      available.length === 0
+        ? 'none'
+        : available
+            .map((browser) =>
+              browser.browserAlias === undefined
+                ? browser.browserId
+                : `${browser.browserAlias} (${browser.browserId})`,
+            )
+            .join(', ');
+    const waitingFor =
+      selector === undefined ? 'a new Chrome profile' : `Chrome profile "${selector}"`;
+    return {
+      ok: false,
+      error: createToolError(
+        TabPilotErrorCode.NO_BROWSER_CONNECTED,
+        `timed out waiting for ${waitingFor} to connect — connected browsers: ${listed}`,
+        'open that Chrome profile with the TabPilot extension enabled, then retry switch_browser',
+        { available },
+      ),
+    };
+  }
+
+  private announceBrowserWait(record: CallRecord, selector: string | undefined): void {
+    const line = switchBrowserWaitNotice(selector);
+    try {
+      this.notice(`${line}\n`);
+    } catch {
+      // A broken stderr sink must not fail the wait.
+    }
+    this.send(record.peer, {
+      v: PROTOCOL_VERSION,
+      id: record.id,
+      type: 'event',
+      event: 'browser_wait',
+      payload: { message: line },
+    });
+  }
+
+  private waitForBrowser(
+    record: CallRecord,
+    timeoutMs: number,
+    check: () => ToolResultPayload | undefined,
+    onTimeout: () => ToolResultPayload,
+  ): Promise<ToolResultPayload> {
+    return new Promise<ToolResultPayload>((resolve) => {
+      const waiter: BrowserWaiter = {
+        peer: record.peer,
+        timer: undefined as unknown as NodeJS.Timeout,
+        resolve,
+        check,
+      };
+      waiter.timer = setTimeout(() => {
+        if (!this.browserWaiters.includes(waiter)) {
+          return;
+        }
+        this.settleBrowserWaiter(waiter, onTimeout());
+      }, timeoutMs);
+      waiter.timer.unref();
+      this.browserWaiters.push(waiter);
+      this.notifyBrowserWaiters();
+    });
+  }
+
+  private notifyBrowserWaiters(): void {
+    for (const waiter of Array.from(this.browserWaiters)) {
+      let payload: ToolResultPayload | undefined;
+      try {
+        payload = waiter.check();
+      } catch {
+        continue;
+      }
+      if (payload !== undefined) {
+        this.settleBrowserWaiter(waiter, payload);
+      }
+    }
+  }
+
+  private settleBrowserWaiter(waiter: BrowserWaiter, payload: ToolResultPayload): void {
+    const index = this.browserWaiters.indexOf(waiter);
+    if (index === -1) {
+      return;
+    }
+    this.browserWaiters.splice(index, 1);
+    clearTimeout(waiter.timer);
+    waiter.resolve(payload);
+  }
+
+  private cancelBrowserWaiters(payload: ToolResultPayload, peer?: Peer): void {
+    for (const waiter of Array.from(this.browserWaiters)) {
+      if (peer !== undefined && waiter.peer !== peer) {
+        continue;
+      }
+      this.settleBrowserWaiter(waiter, payload);
+    }
   }
 
   private dispatchToHost(
@@ -1104,6 +1437,16 @@ export class TabPilotDaemon {
     }
 
     if (peer.role === 'client' && peer.sessionId !== undefined) {
+      this.cancelBrowserWaiters(
+        {
+          ok: false,
+          error: createToolError(
+            TabPilotErrorCode.INTERNAL_ERROR,
+            'client disconnected — reconnect and retry',
+          ),
+        },
+        peer,
+      );
       if (this.clients.get(peer.sessionId) === peer) {
         this.clients.delete(peer.sessionId);
         // `endSession` emits the `session_update` event through its listener.
@@ -1173,37 +1516,24 @@ export class TabPilotDaemon {
   }
 
   private async clearStaleSocket(socketPath: string): Promise<void> {
-    if (!fs.existsSync(socketPath)) {
-      return;
-    }
-
-    const alive = await new Promise<boolean>((resolve) => {
-      const probe = net.connect(socketPath);
-      let settled = false;
-      const finish = (value: boolean): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        probe.destroy();
-        resolve(value);
-      };
-      probe.once('connect', () => {
-        finish(true);
-      });
-      probe.once('error', () => {
-        finish(false);
-      });
-      probe.setTimeout(500, () => {
-        finish(false);
-      });
-    });
-
-    if (alive) {
+    const probe = await probeDaemonSocket(socketPath);
+    if (probe.status === 'open') {
       throw new Error(`another tabpilot daemon is already listening on ${socketPath}`);
+    }
+    if (isDaemonSocketPermissionErrno(probe.errno)) {
+      throw daemonSocketError(socketPath, probe.errno, probe.message);
     }
     fs.rmSync(socketPath, { force: true });
   }
+}
+
+/** Unix-domain peers have no remote address. Loopback covers a future TCP probe. */
+function isLocalPeerSocket(socket: net.Socket): boolean {
+  const remote = socket.remoteAddress;
+  if (remote === undefined || remote === '') {
+    return true;
+  }
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
 }
 
 function summariseResult(tool: string, data: unknown, bytes: number): string {

@@ -259,6 +259,21 @@ interface TabState {
   lastNetworkActivityAt: number;
 }
 
+interface CdpEventWaiter {
+  tabId: number;
+  method: string;
+  timer: ReturnType<typeof setTimeout>;
+  settled: boolean;
+  resolve: (params: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+}
+
+/** A one-shot wait for a CDP event on one tab. `cancel` settles the promise. */
+export interface CdpEventWait {
+  promise: Promise<Record<string, unknown>>;
+  cancel: () => void;
+}
+
 // ---------------------------------------------------------------------------
 // Manager
 // ---------------------------------------------------------------------------
@@ -272,6 +287,7 @@ export class CdpManager {
   readonly #logger: (message: string) => void;
   readonly #tabs = new Map<number, TabState>();
   readonly #attachPromises = new Map<number, Promise<void>>();
+  readonly #eventWaiters = new Set<CdpEventWaiter>();
   #listenersAttached = false;
 
   constructor(options: CdpManagerOptions = {}) {
@@ -421,6 +437,51 @@ export class CdpManager {
     return this.#tabs.get(tabId)?.lastNetworkActivityAt ?? 0;
   }
 
+  /**
+   * Resolve on the next `method` event for `tabId`. Attaches first so the
+   * debugger listener is installed. Call `cancel` when the caller moves on
+   * before the event arrives.
+   */
+  async waitForEvent(tabId: number, method: string, timeoutMs: number): Promise<CdpEventWait> {
+    await this.attach(tabId);
+
+    let resolveWait!: (params: Record<string, unknown>) => void;
+    let rejectWait!: (error: Error) => void;
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      resolveWait = resolve;
+      rejectWait = reject;
+    });
+    // `cancel` rejects without a listener when the caller has already failed
+    // another way. This handler keeps that rejection from going unhandled;
+    // `await promise` still observes it.
+    promise.catch(() => undefined);
+
+    const waiter: CdpEventWaiter = {
+      tabId,
+      method,
+      settled: false,
+      timer: 0 as unknown as ReturnType<typeof setTimeout>,
+      resolve: resolveWait,
+      reject: rejectWait,
+    };
+    waiter.timer = setTimeout(() => {
+      this.#settleWaiter(waiter, () => {
+        rejectWait(new CdpError(`timed out waiting for ${method}`));
+      });
+    }, timeoutMs);
+    (waiter.timer as unknown as { unref?: () => void }).unref?.();
+    this.#eventWaiters.add(waiter);
+
+    return {
+      promise,
+      cancel: () => {
+        this.#settleWaiter(waiter, () => {
+          rejectWait(new CdpError(`cancelled wait for ${method}`));
+        });
+      },
+    };
+  }
+
   // -- dialogs --------------------------------------------------------------
 
   getDialog(tabId: number): DialogInfo {
@@ -445,6 +506,11 @@ export class CdpManager {
   dispose(): void {
     for (const state of this.#tabs.values()) {
       this.#clearIdleTimer(state);
+    }
+    for (const waiter of this.#eventWaiters) {
+      this.#settleWaiter(waiter, () => {
+        waiter.reject(new CdpError(`cancelled wait for ${waiter.method}`));
+      });
     }
   }
 
@@ -562,6 +628,7 @@ export class CdpManager {
 
   #handleEvent(tabId: number, method: string, params: Record<string, unknown> | undefined): void {
     if (params === undefined) {
+      this.#notifyWaiters(tabId, method, {});
       return;
     }
     const state = this.#state(tabId);
@@ -604,6 +671,28 @@ export class CdpManager {
       default:
         break;
     }
+
+    this.#notifyWaiters(tabId, method, params);
+  }
+
+  #notifyWaiters(tabId: number, method: string, params: Record<string, unknown>): void {
+    for (const waiter of this.#eventWaiters) {
+      if (waiter.tabId === tabId && waiter.method === method) {
+        this.#settleWaiter(waiter, () => {
+          waiter.resolve(params);
+        });
+      }
+    }
+  }
+
+  #settleWaiter(waiter: CdpEventWaiter, settle: () => void): void {
+    if (waiter.settled) {
+      return;
+    }
+    waiter.settled = true;
+    clearTimeout(waiter.timer);
+    this.#eventWaiters.delete(waiter);
+    settle();
   }
 
   #pushConsole(state: TabState, params: Record<string, unknown>): void {

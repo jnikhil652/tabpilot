@@ -4,6 +4,12 @@
  * placeholder, `aria-label`, `id` and `name`. Interactive elements get a small
  * boost so "search" prefers the search box over a paragraph that mentions it.
  *
+ * Natural-language crumbs are peeled off before scoring: stopwords and colour
+ * words are dropped, role words ("button", "field", …) boost a matching role
+ * instead of having to appear in the name, synonyms count as weaker hits,
+ * ordinals pick the Nth tied top hit in document order, and position words
+ * ("top", "header", …) add a soft boost from landmarks or the bounding rect.
+ *
  * Returns refs so the agent can then `click` / `form_input` by ref.
  */
 
@@ -36,8 +42,131 @@ export interface FindMatch {
 const DEFAULT_LIMIT = 10;
 const MAX_TEXT_CHARS = 200;
 const INTERACTIVE_BOOST = 20;
+/** Whole-query accessible-name equality. Kept above role + position + meaningful. */
+const EXACT_NAME_BONUS = 200;
+/** Name matches once stopwords are ignored ("Add to cart" vs "add cart"). */
+const MEANINGFUL_EXACT_BONUS = 80;
+const ROLE_BOOST = 48;
+const POSITION_EACH = 12;
+const POSITION_CAP = 24;
+const SYNONYM_SCALE = 0.4;
 
 const WORD_SPLIT = /[^\p{L}\p{N}]+/u;
+
+const STOPWORDS = new Set([
+  'the',
+  'a',
+  'an',
+  'to',
+  'for',
+  'of',
+  'on',
+  'in',
+  'at',
+  'with',
+  'please',
+  'element',
+  'elements',
+  'thing',
+  'things',
+  'and',
+  'or',
+]);
+
+const COLOR_WORDS = new Set([
+  'red',
+  'blue',
+  'green',
+  'yellow',
+  'orange',
+  'purple',
+  'violet',
+  'pink',
+  'black',
+  'white',
+  'gray',
+  'grey',
+  'brown',
+  'cyan',
+  'magenta',
+  'teal',
+  'indigo',
+  'gold',
+  'silver',
+  'beige',
+  'maroon',
+  'navy',
+  'lime',
+  'olive',
+  'aqua',
+  'fuchsia',
+  'tan',
+  'coral',
+  'crimson',
+]);
+
+const POSITION_WORDS = new Set([
+  'top',
+  'bottom',
+  'left',
+  'right',
+  'header',
+  'footer',
+  'sidebar',
+]);
+
+const ORDINAL_WORDS: Readonly<Record<string, number | 'last'>> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+  last: 'last',
+};
+
+/** Role-ish query words → ARIA roles they should boost. */
+const ROLE_WORDS: Readonly<Record<string, readonly string[]>> = {
+  button: ['button'],
+  btn: ['button'],
+  link: ['link'],
+  field: ['textbox', 'searchbox', 'combobox'],
+  input: ['textbox', 'searchbox', 'combobox'],
+  textbox: ['textbox', 'searchbox', 'combobox'],
+  box: ['textbox', 'searchbox', 'combobox'],
+  checkbox: ['checkbox'],
+  radio: ['radio'],
+  dropdown: ['combobox', 'listbox'],
+  select: ['combobox', 'listbox'],
+  tab: ['tab'],
+  menu: ['menu', 'menuitem', 'menuitemcheckbox', 'menuitemradio'],
+  menuitem: ['menu', 'menuitem', 'menuitemcheckbox', 'menuitemradio'],
+  image: ['img', 'image'],
+  icon: ['img', 'image'],
+  heading: ['heading'],
+  title: ['heading'],
+};
+
+const SYNONYM_GROUPS: readonly (readonly string[])[] = [
+  ['search', 'find', 'query'],
+  ['login', 'sign in', 'log in'],
+  ['signup', 'sign up', 'register'],
+  ['cart', 'basket'],
+  ['close', 'dismiss', 'x'],
+  ['submit', 'send', 'continue'],
+  ['settings', 'preferences'],
+];
+
+const SYNONYM_BY_FORM = new Map<string, readonly string[]>();
+for (const group of SYNONYM_GROUPS) {
+  for (const form of group) {
+    SYNONYM_BY_FORM.set(form, group);
+  }
+}
 
 function normalize(value: string): string {
   return value.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -47,6 +176,13 @@ function tokensOf(query: string): string[] {
   return normalize(query)
     .split(WORD_SPLIT)
     .filter((token) => token !== '');
+}
+
+function meaningfulName(name: string): string {
+  return name
+    .split(WORD_SPLIT)
+    .filter((word) => word !== '' && !STOPWORDS.has(word))
+    .join(' ');
 }
 
 /** True when every character of `needle` appears in order in `haystack`. */
@@ -66,6 +202,123 @@ function isSubsequence(needle: string, haystack: string): boolean {
   return false;
 }
 
+function includesPhrase(haystack: string, phrase: string): boolean {
+  const words = haystack.split(WORD_SPLIT).filter((word) => word !== '');
+  const needles = phrase.split(' ').filter((word) => word !== '');
+  if (needles.length === 0 || words.length < needles.length) {
+    return false;
+  }
+  for (let start = 0; start <= words.length - needles.length; start += 1) {
+    let matched = true;
+    for (let offset = 0; offset < needles.length; offset += 1) {
+      if (words[start + offset] !== needles[offset]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function ordinalFromToken(token: string): number | 'last' | null {
+  const named = ORDINAL_WORDS[token];
+  if (named !== undefined) {
+    return named;
+  }
+  const match = /^(\d+)(?:st|nd|rd|th)$/.exec(token);
+  if (match === null) {
+    return null;
+  }
+  const value = Number.parseInt(match[1] ?? '', 10);
+  return value > 0 ? value : null;
+}
+
+function absorbPhrases(tokens: readonly string[]): string[] {
+  const absorbed: string[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const current = tokens[index] ?? '';
+    const next = tokens[index + 1];
+    if (next !== undefined && SYNONYM_BY_FORM.has(`${current} ${next}`)) {
+      absorbed.push(`${current} ${next}`);
+      index += 2;
+      continue;
+    }
+    absorbed.push(current);
+    index += 1;
+  }
+  return absorbed;
+}
+
+interface ParsedQuery {
+  ordinal: number | 'last' | null;
+  roles: Set<string>;
+  positions: Set<string>;
+  contentTokens: string[];
+  normalizedQuery: string;
+}
+
+function parseQuery(query: string): ParsedQuery {
+  let ordinal: number | 'last' | null = null;
+  const hash = /#(\d+)/.exec(query);
+  if (hash !== null) {
+    const value = Number.parseInt(hash[1] ?? '', 10);
+    if (value > 0) {
+      ordinal = value;
+    }
+  }
+
+  const roles = new Set<string>();
+  const positions = new Set<string>();
+  const contentTokens: string[] = [];
+
+  for (const token of absorbPhrases(tokensOf(query.replace(/#\d+/g, ' ')))) {
+    const asOrdinal = ordinalFromToken(token);
+    if (asOrdinal !== null) {
+      if (ordinal === null) {
+        ordinal = asOrdinal;
+      }
+      continue;
+    }
+    if (COLOR_WORDS.has(token)) {
+      continue;
+    }
+    if (POSITION_WORDS.has(token)) {
+      positions.add(token);
+      continue;
+    }
+    const mapped = ROLE_WORDS[token];
+    if (mapped !== undefined) {
+      for (const role of mapped) {
+        roles.add(role);
+      }
+      continue;
+    }
+    if (STOPWORDS.has(token)) {
+      continue;
+    }
+    contentTokens.push(token);
+  }
+
+  // "top" on its own is still a text query. Position is only a hint when the
+  // rest of the query names a target.
+  if (contentTokens.length === 0 && roles.size === 0 && positions.size > 0) {
+    contentTokens.push(...positions);
+    positions.clear();
+  }
+
+  return {
+    ordinal,
+    roles,
+    positions,
+    contentTokens,
+    normalizedQuery: normalize(query),
+  };
+}
+
 interface Fields {
   name: string;
   role: string;
@@ -75,11 +328,26 @@ interface Fields {
   idName: string;
 }
 
-function scoreToken(token: string, fields: Fields): number {
-  let best = 0;
+function scoreExactWord(token: string, fields: Fields): number {
+  const points = (value: string, score: number): number =>
+    value.split(WORD_SPLIT).includes(token) ? score : 0;
+  return Math.max(
+    points(fields.name, 35),
+    points(fields.ariaLabel, 20),
+    points(fields.placeholder, 18),
+    points(fields.idName, 14),
+    points(fields.text, 8),
+  );
+}
 
-  const rest = fields.name.split(WORD_SPLIT);
-  if (rest.includes(token)) {
+function scoreWord(token: string, fields: Fields, fuzzy: boolean): number {
+  if (token.length <= 1) {
+    return scoreExactWord(token, fields);
+  }
+
+  let best = 0;
+  const nameWords = fields.name.split(WORD_SPLIT);
+  if (nameWords.includes(token)) {
     best = Math.max(best, 35);
   }
   if (fields.name.startsWith(token)) {
@@ -108,25 +376,90 @@ function scoreToken(token: string, fields: Fields): number {
     best = Math.max(best, 8);
   }
 
-  if (best === 0 && isSubsequence(token, fields.name)) {
+  if (fuzzy && best === 0 && isSubsequence(token, fields.name)) {
     best = 4;
   }
 
   return best;
 }
 
-function scoreCandidate(query: string, tokens: readonly string[], fields: Fields): number {
-  let score = 0;
-  for (const token of tokens) {
-    score += scoreToken(token, fields);
+function scorePhrase(phrase: string, fields: Fields): number {
+  let best = 0;
+  if (includesPhrase(fields.name, phrase)) {
+    best = Math.max(best, 35);
   }
-  if (score === 0) {
+  if (includesPhrase(fields.ariaLabel, phrase)) {
+    best = Math.max(best, 20);
+  }
+  if (includesPhrase(fields.placeholder, phrase)) {
+    best = Math.max(best, 18);
+  }
+  if (includesPhrase(fields.idName, phrase)) {
+    best = Math.max(best, 14);
+  }
+  if (includesPhrase(fields.text, phrase)) {
+    best = Math.max(best, 8);
+  }
+  return best;
+}
+
+function scoreForm(form: string, fields: Fields, fuzzy: boolean): number {
+  return form.includes(' ') ? scorePhrase(form, fields) : scoreWord(form, fields, fuzzy);
+}
+
+function weaker(score: number): number {
+  if (score <= 0) {
+    return 0;
+  }
+  return Math.max(1, Math.round(score * SYNONYM_SCALE));
+}
+
+/** Direct token hit, or a discounted hit on a listed synonym. */
+function scoreContentToken(token: string, fields: Fields): number {
+  const direct = scoreForm(token, fields, true);
+  let best = direct;
+  const group = SYNONYM_BY_FORM.get(token);
+  if (group === undefined) {
+    return best;
+  }
+  for (const alt of group) {
+    if (alt === token) {
+      continue;
+    }
+    best = Math.max(best, weaker(scoreForm(alt, fields, false)));
+  }
+  return best;
+}
+
+function scoreCandidate(parsed: ParsedQuery, fields: Fields): number {
+  const { contentTokens, roles, normalizedQuery } = parsed;
+
+  if (contentTokens.length === 0) {
+    return roles.has(fields.role) ? ROLE_BOOST : 0;
+  }
+
+  let score = 0;
+  let hit = false;
+  for (const token of contentTokens) {
+    const part = scoreContentToken(token, fields);
+    if (part > 0) {
+      hit = true;
+    }
+    score += part;
+  }
+  if (!hit) {
     return 0;
   }
 
-  const normalizedQuery = normalize(query);
-  if (fields.name === normalizedQuery) {
-    score += 80;
+  if (roles.has(fields.role)) {
+    score += ROLE_BOOST;
+  }
+
+  const contentQuery = contentTokens.join(' ');
+  if (fields.name === normalizedQuery && fields.name !== '') {
+    score += EXACT_NAME_BONUS;
+  } else if (contentQuery !== '' && meaningfulName(fields.name) === contentQuery) {
+    score += MEANINGFUL_EXACT_BONUS;
   } else if (fields.name.startsWith(normalizedQuery)) {
     score += 30;
   } else if (fields.name.includes(normalizedQuery)) {
@@ -134,6 +467,129 @@ function scoreCandidate(query: string, tokens: readonly string[], fields: Fields
   }
 
   return score;
+}
+
+function inLandmark(el: Element, hint: string): boolean {
+  let current: Element | null = el;
+  while (current !== null) {
+    const tag = current.tagName;
+    const role = getRole(current);
+    if ((hint === 'header' || hint === 'top') && (tag === 'HEADER' || role === 'banner')) {
+      return true;
+    }
+    if ((hint === 'footer' || hint === 'bottom') && (tag === 'FOOTER' || role === 'contentinfo')) {
+      return true;
+    }
+    if (
+      (hint === 'sidebar' || hint === 'left' || hint === 'right') &&
+      (tag === 'ASIDE' || role === 'complementary')
+    ) {
+      return true;
+    }
+    if (hint === 'sidebar' && (tag === 'NAV' || role === 'navigation')) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
+
+interface Bounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  spanX: number;
+  spanY: number;
+}
+
+function layoutBounds(elements: readonly Element[]): Bounds | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let active = false;
+  for (const el of elements) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) {
+      continue;
+    }
+    active = true;
+    minX = Math.min(minX, rect.left);
+    minY = Math.min(minY, rect.top);
+    maxX = Math.max(maxX, rect.right);
+    maxY = Math.max(maxY, rect.bottom);
+  }
+  if (!active) {
+    return null;
+  }
+  return { minX, minY, maxX, maxY, spanX: maxX - minX, spanY: maxY - minY };
+}
+
+function inRegion(hint: string, rect: DOMRect, bounds: Bounds): boolean {
+  const centerX = rect.left + rect.width / 2;
+  const centerY = rect.top + rect.height / 2;
+  const tX = bounds.spanX > 1 ? (centerX - bounds.minX) / bounds.spanX : 0.5;
+  const tY = bounds.spanY > 1 ? (centerY - bounds.minY) / bounds.spanY : 0.5;
+  switch (hint) {
+    case 'top':
+    case 'header':
+      return bounds.spanY > 1 && tY <= 0.35;
+    case 'bottom':
+    case 'footer':
+      return bounds.spanY > 1 && tY >= 0.65;
+    case 'left':
+      return bounds.spanX > 1 && tX <= 0.35;
+    case 'right':
+      return bounds.spanX > 1 && tX >= 0.65;
+    case 'sidebar':
+      return bounds.spanX > 1 && (tX <= 0.25 || tX >= 0.75);
+    default:
+      return false;
+  }
+}
+
+function positionBonus(el: Element, hints: ReadonlySet<string>, bounds: Bounds | null): number {
+  if (hints.size === 0) {
+    return 0;
+  }
+  const rect = el.getBoundingClientRect();
+  const hasBox = rect.width > 0 || rect.height > 0;
+  let bonus = 0;
+  for (const hint of hints) {
+    if (inLandmark(el, hint)) {
+      bonus += POSITION_EACH;
+      continue;
+    }
+    if (hasBox && bounds !== null && inRegion(hint, rect, bounds)) {
+      bonus += POSITION_EACH;
+    }
+  }
+  return Math.min(bonus, POSITION_CAP);
+}
+
+interface Scored {
+  el: Element;
+  score: number;
+  index: number;
+}
+
+/**
+ * Move the Nth member of the top tied group to the front. The group is already
+ * in document order. Out-of-range ordinals leave the list alone.
+ */
+function applyOrdinal(items: readonly Scored[], ordinal: number | 'last' | null): Scored[] {
+  if (ordinal === null || items.length === 0) {
+    return [...items];
+  }
+  const best = items[0]?.score ?? 0;
+  const group = items.filter((item) => item.score === best);
+  const pick = ordinal === 'last' ? group.length - 1 : ordinal - 1;
+  const chosen = group[pick];
+  if (chosen === undefined || pick <= 0) {
+    return [...items];
+  }
+  return [chosen, ...items.filter((item) => item !== chosen)];
 }
 
 function truncate(value: string, max: number): string {
@@ -153,14 +609,18 @@ export function findElements(
   const requestedLimit = options.limit ?? DEFAULT_LIMIT;
   const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.floor(requestedLimit)) : DEFAULT_LIMIT;
 
-  const tokens = tokensOf(query);
-  if (tokens.length === 0) {
+  const parsed = parseQuery(query);
+  if (parsed.contentTokens.length === 0 && parsed.roles.size === 0) {
     return [];
   }
 
-  const scored: Array<{ el: Element; score: number }> = [];
+  const scored: Scored[] = [];
+  let index = 0;
 
   for (const el of collectElements(root)) {
+    const docIndex = index;
+    index += 1;
+
     const interactive = isInteractiveElement(el);
     if (interactiveOnly && !interactive) {
       continue;
@@ -182,20 +642,28 @@ export function findElements(
       idName: normalize(`${el.getAttribute('id') ?? ''} ${el.getAttribute('name') ?? ''}`),
     };
 
-    let score = scoreCandidate(query, tokens, fields);
+    let score = scoreCandidate(parsed, fields);
     if (score === 0) {
       continue;
     }
     if (interactive) {
       score += INTERACTIVE_BOOST;
     }
-    scored.push({ el, score });
+    scored.push({ el, score, index: docIndex });
   }
 
-  scored.sort((a, b) => b.score - a.score);
+  const bounds = parsed.positions.size > 0 ? layoutBounds(scored.map((item) => item.el)) : null;
+  if (parsed.positions.size > 0) {
+    for (const item of scored) {
+      item.score += positionBonus(item.el, parsed.positions, bounds);
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  const ordered = applyOrdinal(scored, parsed.ordinal);
 
   const matches: FindMatch[] = [];
-  for (const { el, score } of scored.slice(0, limit)) {
+  for (const { el, score } of ordered.slice(0, limit)) {
     const rect = el.getBoundingClientRect();
     matches.push({
       ref: registry.assign(el),

@@ -90,6 +90,33 @@ export interface SessionMeta {
   windowId?: number;
 }
 
+/** A tab the user can hand to a session, or the reason the side panel disables sharing. */
+export interface ActiveTabShare {
+  tabId?: number;
+  url?: string;
+  title?: string;
+  shareable: boolean;
+  reason?: string;
+}
+
+export interface AdoptCandidate {
+  tabId: number;
+  url: string;
+  title: string;
+}
+
+/** Exactly one of `tabId`, `active`, or `url`. `title` only narrows `url`. */
+export interface AdoptSelector {
+  tabId?: number;
+  active?: boolean;
+  url?: string;
+  title?: string;
+}
+
+export type AdoptResolution =
+  | { kind: 'tab'; tab: AdoptCandidate }
+  | { kind: 'ambiguous'; candidates: AdoptCandidate[] };
+
 export interface SessionSummary {
   sessionId: string;
   agentName: string;
@@ -182,13 +209,31 @@ interface TabLike {
   windowId?: number;
 }
 
+interface TabsQuery {
+  groupId?: number;
+  windowId?: number;
+  active?: boolean;
+}
+
 interface TabsApi {
   create?(props: { url?: string; active?: boolean; windowId?: number }): Promise<TabLike>;
   get?(tabId: number): Promise<TabLike>;
-  query?(info: { groupId?: number; windowId?: number }): Promise<TabLike[]>;
+  query?(info: TabsQuery): Promise<TabLike[]>;
   remove?(tabId: number | number[]): Promise<void>;
   group?(options: { tabIds: number[]; groupId?: number }): Promise<number>;
   update?(tabId: number, props: { url?: string; active?: boolean }): Promise<TabLike>;
+}
+
+interface WindowLike {
+  id?: number;
+  type?: string;
+}
+
+interface WindowsApi {
+  getLastFocused?(query?: {
+    populate?: boolean;
+    windowTypes?: readonly string[];
+  }): Promise<WindowLike>;
 }
 
 interface TabGroupsApi {
@@ -201,6 +246,49 @@ interface TabGroupsApi {
 interface ChromeLike {
   tabs?: TabsApi;
   tabGroups?: TabGroupsApi;
+  windows?: WindowsApi;
+}
+
+/** Chrome's "not in a group" sentinel. A real TabPilot group id is never -1. */
+const TAB_GROUP_ID_NONE = -1;
+
+/**
+ * Pages an agent must not pick up by URL, and that the side panel will not share.
+ * `chrome://` and `chrome-extension://` are browser UI. The Web Store is the
+ * same class of page: Chrome blocks extensions from driving it.
+ */
+export function isUnshareablePageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('chrome://') || lower.startsWith('chrome-extension://')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (host === 'chromewebstore.google.com') {
+      return true;
+    }
+    if (host === 'chrome.google.com' && (path === '/webstore' || path.startsWith('/webstore/'))) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function includesFold(haystack: string, needle: string): boolean {
+  return haystack.toLowerCase().includes(needle.trim().toLowerCase());
+}
+
+function candidateOf(tab: TabLike, tabId: number): AdoptCandidate {
+  return {
+    tabId,
+    url: tab.url ?? '',
+    title: tab.title ?? '',
+  };
 }
 
 interface SessionState {
@@ -418,11 +506,159 @@ export class TabGroupManager {
     }
 
     session.tabs.add(tabId);
+    session.collapsed = false;
+    this.#cancelCleanup(session);
+    for (const other of this.#sessions.values()) {
+      if (other !== session) {
+        other.tabs.delete(tabId);
+      }
+    }
+    if (session.groupId !== undefined) {
+      await this.#updateGroup(session.groupId, { collapsed: false });
+    }
     return {
       tabId,
       url: tab.url ?? '',
       title: tab.title ?? '',
     };
+  }
+
+  /**
+   * Pick the tab an agent asked to adopt. Does not move it and does not ask
+   * for approval. Zero URL matches throw. Several matches come back unadopted
+   * so the caller can show them and wait for a `tabId`.
+   */
+  async resolveAdopt(selector: AdoptSelector): Promise<AdoptResolution> {
+    const hasTabId = selector.tabId !== undefined;
+    const hasActive = selector.active === true;
+    const url = selector.url?.trim();
+    const hasUrl = url !== undefined && url !== '';
+    const selectors = [hasTabId, hasActive, hasUrl].filter(Boolean).length;
+    if (selectors !== 1) {
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        'invalid arguments — tabs_adopt requires exactly one of tabId, active: true, or url',
+        NEXT_STEPS.invalidArgs,
+      );
+    }
+    if (selector.title !== undefined && !hasUrl) {
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        'invalid arguments — title is only valid together with url',
+        NEXT_STEPS.invalidArgs,
+      );
+    }
+
+    if (hasTabId && selector.tabId !== undefined) {
+      const tab = await this.#requireTab(selector.tabId, 'tabs_adopt');
+      return { kind: 'tab', tab: candidateOf(tab, selector.tabId) };
+    }
+
+    if (hasActive) {
+      const tab = await this.#focusedTab();
+      const tabId = tabIdOf(tab, 'tabs_adopt');
+      return { kind: 'tab', tab: candidateOf(tab, tabId) };
+    }
+
+    const title = selector.title?.trim();
+    const matches = (await this.#allTabs())
+      .flatMap((tab) => {
+        if (typeof tab.id !== 'number' || this.#inAnyTabPilotGroup(tab)) {
+          return [];
+        }
+        const tabUrl = tab.url ?? '';
+        if (isUnshareablePageUrl(tabUrl) || url === undefined || !includesFold(tabUrl, url)) {
+          return [];
+        }
+        const tabTitle = tab.title ?? '';
+        if (title !== undefined && title !== '' && !includesFold(tabTitle, title)) {
+          return [];
+        }
+        return [{ tabId: tab.id, url: tabUrl, title: tabTitle }];
+      })
+      .toSorted((left, right) => left.tabId - right.tabId);
+
+    if (matches.length === 0) {
+      const quoted =
+        title === undefined || title === '' ? `"${url}"` : `"${url}" with title "${title}"`;
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        `no open tab matches ${quoted} — call tabs_adopt with a tabId or active: true`,
+        'Grouped TabPilot tabs and chrome://, extension, and Web Store pages are skipped. Pass one tabId, or active: true for the focused tab.',
+        { url, ...(title === undefined || title === '' ? {} : { title }) },
+      );
+    }
+
+    if (matches.length > 1) {
+      return { kind: 'ambiguous', candidates: matches };
+    }
+
+    const only = matches[0];
+    if (only === undefined) {
+      throw new ToolError(
+        TabPilotErrorCode.INTERNAL_ERROR,
+        'tabs_adopt lost its only match — retry',
+        NEXT_STEPS.invalidArgs,
+      );
+    }
+    return { kind: 'tab', tab: only };
+  }
+
+  /**
+   * The focused tab of the last-focused normal window, and whether the side
+   * panel may hand it to a session. Never throws: a missing window is
+   * "not shareable".
+   */
+  async activeTabShare(): Promise<ActiveTabShare> {
+    let tab: TabLike | undefined;
+    try {
+      tab = await this.#focusedTab();
+    } catch {
+      tab = undefined;
+    }
+    if (tab === undefined || typeof tab.id !== 'number') {
+      return { shareable: false, reason: 'No focused tab in a normal window' };
+    }
+    return this.#shareStateFor(tab, tab.id);
+  }
+
+  /**
+   * User-initiated share from the side panel. Moves the tab into the session
+   * group with no adopt approval. Refuses browser-internal pages and tabs
+   * that already sit in a TabPilot group.
+   */
+  async shareTab(
+    sessionId: string,
+    tabId?: number,
+  ): Promise<{ tabId: number; url: string; title: string; sessionId: string }> {
+    const session = this.#sessions.get(sessionId);
+    if (session === undefined) {
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        'that session is not active — start it before sharing this tab',
+        'Wait for the agent session to appear in the side panel, then share again',
+      );
+    }
+
+    const tab =
+      tabId === undefined
+        ? await this.#focusedTab()
+        : await this.#requireTab(tabId, 'share_tab');
+    const resolvedId = tabIdOf(tab, 'share_tab');
+    const state = this.#shareStateFor(tab, resolvedId);
+    if (!state.shareable) {
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        state.reason ?? 'this tab cannot be shared',
+        'Switch to a normal page that is not already in a TabPilot group',
+        { tabId: resolvedId },
+      );
+    }
+
+    const adopted = await this.tabsAdopt(sessionId, resolvedId, true, {
+      agentName: session.agentName,
+    });
+    return { ...adopted, sessionId };
   }
 
   /** "Keep tabs": a pinned session is never auto-closed. */
@@ -524,6 +760,88 @@ export class TabGroupManager {
 
   #tabs(): TabsApi {
     return this.#chrome.tabs ?? {};
+  }
+
+  #shareStateFor(tab: TabLike, tabId: number): ActiveTabShare {
+    const url = tab.url ?? '';
+    const title = tab.title ?? '';
+    if (isUnshareablePageUrl(url)) {
+      return {
+        tabId,
+        url,
+        title,
+        shareable: false,
+        reason: 'Chrome pages cannot be shared',
+      };
+    }
+    if (this.#inAnyTabPilotGroup(tab)) {
+      return {
+        tabId,
+        url,
+        title,
+        shareable: false,
+        reason: 'This tab is already in a TabPilot group',
+      };
+    }
+    return { tabId, url, title, shareable: true };
+  }
+
+  #inAnyTabPilotGroup(tab: TabLike): boolean {
+    for (const session of this.#sessions.values()) {
+      if (tab.id !== undefined && session.tabs.has(tab.id)) {
+        return true;
+      }
+      if (
+        session.groupId !== undefined &&
+        session.groupId !== TAB_GROUP_ID_NONE &&
+        tab.groupId === session.groupId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async #focusedTab(): Promise<TabLike> {
+    const getLastFocused = this.#chrome.windows?.getLastFocused;
+    if (getLastFocused === undefined) {
+      throw new ToolError(
+        TabPilotErrorCode.INTERNAL_ERROR,
+        'chrome.windows.getLastFocused is unavailable — reload the extension',
+        'Reload the extension and retry',
+      );
+    }
+    const window = await getLastFocused({ windowTypes: ['normal'] });
+    const windowId = window?.id;
+    if (windowId === undefined) {
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        'no focused tab in a normal window — focus a Chrome window and retry',
+        'Focus a normal window, or pass tabId or url',
+      );
+    }
+    const query = this.#tabs().query;
+    if (query === undefined) {
+      throw this.#unavailable('chrome.tabs.query');
+    }
+    const tabs = await query({ active: true, windowId });
+    const tab = tabs.find((entry) => typeof entry.id === 'number');
+    if (tab === undefined) {
+      throw new ToolError(
+        TabPilotErrorCode.INVALID_ARGS,
+        'no focused tab in a normal window — focus a Chrome window and retry',
+        'Focus a normal window, or pass tabId or url',
+      );
+    }
+    return tab;
+  }
+
+  async #allTabs(): Promise<TabLike[]> {
+    const query = this.#tabs().query;
+    if (query === undefined) {
+      throw this.#unavailable('chrome.tabs.query');
+    }
+    return query({});
   }
 
   #unavailable(method: string): ToolError {

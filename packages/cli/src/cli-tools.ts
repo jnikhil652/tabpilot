@@ -18,7 +18,7 @@ import {
   type ToolName,
 } from '@tabpilot/protocol';
 
-import { DaemonClient } from './client.js';
+import { DaemonClient, DaemonConnectionError } from './client.js';
 
 export class CliUsageError extends Error {
   constructor(message: string) {
@@ -60,7 +60,15 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
     flags: { url: flag('url', 'string') },
   },
   tabs_close: { positionals: ['tabId'], flags: { ...tabId } },
-  tabs_adopt: { positionals: ['tabId'], flags: { ...tabId } },
+  tabs_adopt: {
+    positionals: ['tabId'],
+    flags: {
+      ...tabId,
+      active: flag('active', 'boolean'),
+      url: flag('url', 'string'),
+      title: flag('title', 'string'),
+    },
+  },
   navigate: {
     positionals: ['url'],
     flags: {
@@ -209,7 +217,11 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
   },
   file_upload: {
     positionals: ['ref'],
-    flags: { ref: flag('ref', 'string'), ...tabId },
+    flags: {
+      ref: flag('ref', 'string'),
+      selector: flag('selector', 'string'),
+      ...tabId,
+    },
     rest: 'paths',
   },
   upload_image: {
@@ -232,7 +244,17 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
   },
   gif_record: {
     positionals: ['action'],
-    flags: { action: flag('action', 'string'), ...tabId },
+    flags: {
+      action: flag('action', 'string'),
+      'show-clicks': flag('showClicks', 'boolean'),
+      'show-labels': flag('showLabels', 'boolean'),
+      quality: flag('quality', 'string'),
+      fps: flag('fps', 'number'),
+      'delay-ms': flag('delayMs', 'number'),
+      'max-width': flag('maxWidth', 'number'),
+      filename: flag('filename', 'string'),
+      ...tabId,
+    },
   },
   batch: { positionals: [], flags: {} },
   list_browsers: { positionals: [], flags: {} },
@@ -241,6 +263,14 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
     flags: {
       'browser-id': flag('browserId', 'string'),
       'browser-alias': flag('browserAlias', 'string'),
+    },
+  },
+  switch_browser: {
+    positionals: ['browserId'],
+    flags: {
+      'browser-id': flag('browserId', 'string'),
+      'browser-alias': flag('browserAlias', 'string'),
+      'timeout-ms': flag('timeoutMs', 'number'),
     },
   },
   dialog: {
@@ -563,6 +593,8 @@ export interface RunToolCliOptions {
   /** Defaults to `process.stderr.write`. */
   stderr?: (text: string) => void;
   defaultTimeoutMs?: number;
+  /** How long to wait for a spawned daemon. Defaults to the client timeout. */
+  startTimeoutMs?: number;
 }
 
 function writeJson(
@@ -591,6 +623,7 @@ export async function runToolCli(
   options: RunToolCliOptions = {},
 ): Promise<number> {
   const out = options.stdout ?? ((text: string): void => void process.stdout.write(text));
+  const err = options.stderr ?? ((text: string): void => void process.stderr.write(text));
 
   let parsed: ParsedCliToolArgs;
   try {
@@ -617,6 +650,10 @@ export async function runToolCli(
         ...(options.defaultTimeoutMs === undefined
           ? {}
           : { defaultToolTimeoutMs: options.defaultTimeoutMs }),
+        ...(options.startTimeoutMs === undefined
+          ? {}
+          : { startTimeoutMs: options.startTimeoutMs }),
+        stderr: err,
       });
       await client.connect();
     }
@@ -668,11 +705,14 @@ export async function runToolCli(
     });
     return 0;
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause);
-    writeJson(out, {
-      ok: false,
-      error: createToolError(TabPilotErrorCode.INTERNAL_ERROR, message),
-    });
+    const error =
+      cause instanceof DaemonConnectionError
+        ? createToolError(cause.code, cause.message, cause.nextStep)
+        : createToolError(
+            TabPilotErrorCode.INTERNAL_ERROR,
+            cause instanceof Error ? cause.message : String(cause),
+          );
+    writeJson(out, { ok: false, error });
     return 1;
   } finally {
     if (ownsClient) {

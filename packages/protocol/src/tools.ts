@@ -28,6 +28,7 @@ export const TOOL_NAMES = [
   'batch',
   'list_browsers',
   'select_browser',
+  'switch_browser',
   'dialog',
   'fetch_handle',
 ] as const;
@@ -133,10 +134,49 @@ export const TabsCloseOutputSchema = z.object({
   closed: z.literal(true),
 });
 
-export const TabsAdoptInputSchema = z.object({
+/**
+ * Exactly one selector: `tabId`, `active: true` (the focused tab), or `url`
+ * (case-insensitive substring). `title` only narrows a `url` match.
+ */
+export const TabsAdoptInputSchema = z
+  .object({
+    tabId: z.number().int().nonnegative().optional(),
+    active: z.literal(true).optional(),
+    url: z.string().trim().min(1).optional(),
+    title: z.string().trim().min(1).optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const selectors = [value.tabId !== undefined, value.active === true, value.url !== undefined]
+      .filter(Boolean).length;
+    if (selectors !== 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'tabs_adopt requires exactly one of tabId, active: true, or url',
+      });
+    }
+    if (value.title !== undefined && value.url === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'title is only valid together with url',
+      });
+    }
+  });
+
+const TabsAdoptCandidateSchema = z.object({
   tabId: z.number().int().nonnegative(),
+  title: z.string(),
+  url: z.string(),
 });
-export const TabsAdoptOutputSchema = TabsCreateOutputSchema;
+
+export const TabsAdoptOutputSchema = z.union([
+  TabsCreateOutputSchema,
+  z.object({
+    adopted: z.literal(false),
+    message: z.string().optional(),
+    candidates: z.array(TabsAdoptCandidateSchema).min(2),
+  }),
+]);
 
 export const NavigateInputSchema = z.object({
   ...tabIdField,
@@ -228,7 +268,17 @@ export const TypeInputSchema = z.object({
   ref: RefSchema.optional(),
   submit: z.boolean().optional(),
 });
-export const TypeOutputSchema = z.object({ typed: z.literal(true) });
+export const TypeOutputSchema = z
+  .object({
+    typed: z.literal(true),
+    verified: z.boolean(),
+    method: z.enum(['insertText', 'keyEvents', 'execCommand']),
+    warning: z.string().min(1).optional(),
+  })
+  .refine((value) => value.verified || value.warning !== undefined, {
+    message: 'warning is required when verified is false',
+    path: ['warning'],
+  });
 
 export const KeyInputSchema = z.object({
   ...tabIdField,
@@ -366,12 +416,37 @@ export const WaitForOutputSchema = z.object({
   url: z.string(),
 });
 
-export const FileUploadInputSchema = z.object({
-  ...tabIdField,
-  ref: RefSchema,
-  paths: z.array(z.string().min(1)).min(1),
+/** How `file_upload` found the `<input type="file">` it wrote. */
+export const FileUploadViaSchema = z.enum([
+  'self',
+  'descendant',
+  'label',
+  'nearby',
+  'selector',
+  'file-chooser',
+]);
+
+export const FileUploadInputSchema = z
+  .object({
+    ...tabIdField,
+    ref: RefSchema.optional(),
+    /** CSS selector that points at the file input itself. */
+    selector: z.string().min(1).optional(),
+    paths: z.array(z.string().min(1)).min(1),
+  })
+  .superRefine((value, ctx) => {
+    if (value.ref === undefined && value.selector === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'file_upload requires ref or selector',
+        path: ['ref'],
+      });
+    }
+  });
+export const FileUploadOutputSchema = z.object({
+  uploaded: z.literal(true),
+  via: FileUploadViaSchema,
 });
-export const FileUploadOutputSchema = z.object({ uploaded: z.literal(true) });
 
 export const UploadImageInputSchema = z
   .object({
@@ -401,9 +476,37 @@ export const ResizeWindowOutputSchema = z.object({
   height: z.number().positive(),
 });
 
+/**
+ * GIF quality. Numbers follow gif.js: 1 is the finest palette sample, 30 is the coarsest.
+ * Named presets map to 1 (`high`), 10 (`medium`) and 30 (`low`).
+ */
+export const GifQualitySchema = z.preprocess(
+  (value) => {
+    if (typeof value === 'string' && /^(?:[1-9]|[12]\d|30)$/.test(value.trim())) {
+      return Number(value.trim());
+    }
+    return value;
+  },
+  z.union([z.number().int().min(1).max(30), z.enum(['low', 'medium', 'high'])]),
+);
+
 export const GifRecordInputSchema = z.object({
   ...tabIdField,
   action: z.enum(['start', 'stop', 'export']),
+  /** Draw a circle and ripple on click and drag frames. Default true. */
+  showClicks: z.boolean().default(true),
+  /** Draw a caption bar with the action label. Default true. */
+  showLabels: z.boolean().default(true),
+  /** Palette sample quality. Default `medium`. */
+  quality: GifQualitySchema.default('medium'),
+  /** Frames per second used when `delayMs` is omitted. */
+  fps: z.number().positive().max(60).optional(),
+  /** Frame delay in milliseconds. Wins over `fps` when both are set. */
+  delayMs: z.number().int().positive().max(60_000).optional(),
+  /** Downscale frames wider than this many pixels. */
+  maxWidth: z.number().int().positive().max(4096).optional(),
+  /** Download name under `tabpilot/`. Path segments are stripped. */
+  filename: z.string().trim().min(1).max(120).optional(),
 });
 export const GifRecordOutputSchema = z.object({
   recording: z.boolean(),
@@ -455,6 +558,30 @@ export const SelectBrowserOutputSchema = z.object({
   browserAlias: BrowserAliasSchema.optional(),
 });
 
+/** How long `switch_browser` waits for a profile before failing. */
+export const SWITCH_BROWSER_DEFAULT_TIMEOUT_MS = 60_000;
+export const SWITCH_BROWSER_MAX_TIMEOUT_MS = 300_000;
+
+export const SwitchBrowserInputSchema = z.object({
+  /** Exact stable id, or (for convenience) an alias selector. Omit both to wait for a new profile. */
+  browserId: z.string().min(1).optional(),
+  /** Alias selector. Ignored when `browserId` is set, matching `select_browser`. */
+  browserAlias: BrowserAliasSchema.optional(),
+  /** Wait budget when the profile is not connected yet. Default 60s, max 5 min. */
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(SWITCH_BROWSER_MAX_TIMEOUT_MS)
+    .optional(),
+});
+export const SwitchBrowserOutputSchema = z.object({
+  browserId: z.string().min(1),
+  browserAlias: BrowserAliasSchema.optional(),
+  /** Present after a wait. An already-connected match omits it. */
+  waitedMs: z.number().int().nonnegative().optional(),
+});
+
 export const DialogInputSchema = z.object({
   ...tabIdField,
   action: z.enum(['read', 'accept', 'dismiss']),
@@ -499,6 +626,7 @@ export const TOOL_INPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   batch: BatchInputSchema,
   list_browsers: ListBrowsersInputSchema,
   select_browser: SelectBrowserInputSchema,
+  switch_browser: SwitchBrowserInputSchema,
   dialog: DialogInputSchema,
   fetch_handle: FetchHandleInputSchema,
 };
@@ -531,6 +659,7 @@ export const TOOL_OUTPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   batch: BatchOutputSchema,
   list_browsers: ListBrowsersOutputSchema,
   select_browser: SelectBrowserOutputSchema,
+  switch_browser: SwitchBrowserOutputSchema,
   dialog: DialogOutputSchema,
   fetch_handle: FetchHandleOutputSchema,
 };
@@ -539,13 +668,14 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   tabs_context: 'List the tabs in the current session (id, url, title, active).',
   tabs_create: 'Open a tab inside the session tab group.',
   tabs_close: 'Close a tab that belongs to the session.',
-  tabs_adopt: 'Move an existing tab into the session group after adopt approval.',
+  tabs_adopt:
+    'Move an existing tab into the session group after adopt approval. Pass exactly one of tabId, active: true, or a url substring (optional title).',
   navigate: 'Go to a URL, or go back, forward, or reload, then wait for load or network idle.',
   screenshot: 'Capture a JPEG of the page or a region, with a scale factor for CSS pixels.',
   click: 'Click an element by ref or CSS coordinates.',
   hover: 'Move the pointer over an element by ref or CSS coordinates.',
   drag: 'Drag from one ref or point to another.',
-  type: 'Insert text into the focused element or a ref, optionally submitting.',
+  type: 'Insert text into the focused element or a ref, optionally submitting. Focuses the editable target, verifies the text landed, and falls back when it does not.',
   key: 'Press a key chord such as cmd+a.',
   scroll: 'Scroll the page or an element by direction and amount.',
   read_page: 'Read a compact accessibility tree with ref ids.',
@@ -556,14 +686,18 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   console: 'Read the per-tab console ring buffer, optionally filtered by a regex.',
   network: 'Read recent network requests, with bodies only when asked.',
   wait_for: 'Wait until text, a selector, a ref, a URL, or network idle matches.',
-  file_upload: 'Set local file paths on a file input. Paths must stay inside allowed directories.',
+  file_upload:
+    'Set local file paths on a file input, including a hidden one. Pass a ref or a CSS selector. Paths must stay inside allowed directories.',
   upload_image: 'Paste or drop an image from a local path or a stored handle.',
   resize_window: 'Resize the browser window.',
-  gif_record: 'Start, stop, or export a GIF of the tab.',
+  gif_record:
+    'Start, stop, or export a GIF of the tab. Export can draw click markers and action labels, and set quality, frame rate, max width and filename.',
   batch: 'Run several tool calls in one round-trip.',
   list_browsers: 'List connected browser profiles with their stable id and optional alias.',
   select_browser:
     'Pin the session to a connected browser profile by exact browserId or case-insensitive alias.',
+  switch_browser:
+    'Pin the session to a browser profile, waiting for that profile to connect if needed. With no id or alias, wait for a new profile.',
   dialog: 'Read, accept, or dismiss a JavaScript dialog.',
   fetch_handle: 'Fetch a large result previously stored by the daemon.',
 };

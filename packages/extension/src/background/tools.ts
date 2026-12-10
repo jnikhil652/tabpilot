@@ -45,10 +45,19 @@ import {
   toToolError,
 } from './errors.js';
 import { tabNotInSessionError, type TabGroupManager } from './tab-groups.js';
+import {
+  GifActionLog,
+  gifExportFilename,
+  readGifRecordOptions,
+  type GifAction,
+  type GifActionDraft,
+} from './gif-log.js';
 
 export const MAX_SCREENSHOT_WIDTH = 1280;
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 export const DEFAULT_NAVIGATION_TIMEOUT_MS = 20_000;
+/** How long `file_upload` waits for `Page.fileChooserOpened` after clicking. */
+export const FILE_CHOOSER_TIMEOUT_MS = 1_500;
 const NETWORK_IDLE_QUIET_MS = 500;
 const WAIT_POLL_MS = 200;
 
@@ -74,6 +83,8 @@ export interface ToolDispatcherOptions {
   now?: () => number;
   /** Diagnostics sink. */
   logger?: (message: string) => void;
+  /** Wait for `Page.fileChooserOpened` during `file_upload`. */
+  fileChooserTimeoutMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +224,92 @@ function cdpError(message: string): ToolError {
   );
 }
 
+function textLanded(before: string, after: string, text: string): boolean {
+  if (text === '') {
+    return true;
+  }
+  return after !== before && after.includes(text);
+}
+
+function typePoint(response: Record<string, unknown>): Point {
+  const x = asNumber(response['x']);
+  const y = asNumber(response['y']);
+  if (x === undefined || y === undefined) {
+    throw new ToolError(
+      TabPilotErrorCode.NOT_FOUND,
+      'the editable field has no position on the page',
+      'Scroll the composer into view and retry',
+    );
+  }
+  return { x, y };
+}
+
+interface CharacterStroke {
+  key: string;
+  code: string;
+  keyCode: number;
+  text: string;
+}
+
+/** One typed character as a CDP key, so a contenteditable that ignores `insertText` still receives it. */
+function keyStrokeFor(char: string): CharacterStroke {
+  if (char === '\n' || char === '\r') {
+    return { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' };
+  }
+  if (char === '\t') {
+    return { key: 'Tab', code: 'Tab', keyCode: 9, text: '\t' };
+  }
+  if (char === ' ') {
+    return { key: ' ', code: 'Space', keyCode: 32, text: ' ' };
+  }
+  if (/^[a-zA-Z]$/.test(char)) {
+    const upper = char.toUpperCase();
+    return { key: char, code: `Key${upper}`, keyCode: upper.charCodeAt(0), text: char };
+  }
+  if (/^[0-9]$/.test(char)) {
+    return { key: char, code: `Digit${char}`, keyCode: char.charCodeAt(0), text: char };
+  }
+  return { key: char, code: '', keyCode: char.charCodeAt(0), text: char };
+}
+
+const FILE_INPUT_VIAS = new Set(['self', 'descendant', 'label', 'nearby', 'selector']);
+
+function isFileInputVia(
+  value: string | undefined,
+): value is 'self' | 'descendant' | 'label' | 'nearby' | 'selector' {
+  return value !== undefined && FILE_INPUT_VIAS.has(value);
+}
+
+function isFileChooserTimeout(cause: unknown): boolean {
+  return (
+    cause instanceof CdpError &&
+    cause.message.includes('timed out waiting for Page.fileChooserOpened')
+  );
+}
+
+/** Page-world walk that finds the content-script marker, including open shadow roots. */
+function fileInputLookupExpression(marker: string): string {
+  const selector = `[data-tabpilot-file-target="${marker}"]`;
+  return `(() => {
+    const selector = ${JSON.stringify(selector)};
+    const visit = (root) => {
+      if (root == null || typeof root.querySelector !== "function") return null;
+      const found = root.querySelector(selector);
+      if (found) return found;
+      const nodes = root.querySelectorAll("*");
+      for (let index = 0; index < nodes.length; index += 1) {
+        const shadow = nodes[index] && nodes[index].shadowRoot;
+        if (shadow) {
+          const inner = visit(shadow);
+          if (inner) return inner;
+        }
+      }
+      return null;
+    };
+    return visit(document);
+  })()`;
+}
+
 /** `batch` accepts the protocol's `steps`/`tool` and the legacy `calls`/`name`. */
 export function normalizeBatchArgs(
   tool: string,
@@ -340,7 +437,9 @@ export class ToolDispatcher {
   readonly #approvals: ApprovalManager;
   readonly #now: () => number;
   readonly #logger: (message: string) => void;
+  readonly #fileChooserTimeoutMs: number;
   readonly #recording = new Set<number>();
+  readonly #gifLog = new GifActionLog();
   #killSwitch = false;
 
   constructor(options: ToolDispatcherOptions) {
@@ -354,6 +453,7 @@ export class ToolDispatcher {
     this.#now = options.now ?? Date.now;
     this.#logger =
       options.logger ?? ((message: string): void => void console.warn(`[tabpilot] ${message}`));
+    this.#fileChooserTimeoutMs = options.fileChooserTimeoutMs ?? FILE_CHOOSER_TIMEOUT_MS;
   }
 
   get killSwitchActive(): boolean {
@@ -468,22 +568,8 @@ export class ToolDispatcher {
         };
       }
 
-      case 'tabs_adopt': {
-        const tabId = this.#requiredTabId(args);
-        const tab = await this.#tab(tabId);
-        await this.#approvals.requestAdoptApproval({
-          sessionId: context.sessionId,
-          agentName: context.agentName,
-          tabId,
-          url: tab.url ?? '',
-        });
-        return {
-          result: await this.#tabGroups.tabsAdopt(context.sessionId, tabId, true, {
-            agentName: context.agentName,
-          }),
-          untrusted: false,
-        };
-      }
+      case 'tabs_adopt':
+        return this.#adopt(args, context);
 
       case 'navigate':
         return this.#navigate(args, context);
@@ -612,6 +698,7 @@ export class ToolDispatcher {
 
       case 'list_browsers':
       case 'select_browser':
+      case 'switch_browser':
       case 'fetch_handle':
         throw invalidArgs(`${tool} is handled by the TabPilot daemon, not the extension`);
 
@@ -671,6 +758,7 @@ export class ToolDispatcher {
     }
 
     const tab = await this.#tab(tabId);
+    await this.#recordGif(tabId, { kind: 'navigate', url: tab.url ?? url ?? '' });
     return {
       result: { tabId, url: tab.url ?? '', title: tab.title ?? '' },
       untrusted: false,
@@ -905,6 +993,7 @@ export class ToolDispatcher {
       await this.#mouse(tabId, 'mouseMoved', to, { button: 'left', buttons: 1 });
       await this.#mouse(tabId, 'mouseReleased', to, { button: 'left' });
       await this.#pulseOverlay(tabId, to);
+      await this.#recordGif(tabId, { kind: 'drag', x: to.x, y: to.y });
       return { result: { dragged: true }, untrusted: false };
     }
 
@@ -929,6 +1018,12 @@ export class ToolDispatcher {
 
     if (tool === 'hover') {
       await this.#mouse(tabId, 'mouseMoved', target);
+      await this.#recordGif(tabId, {
+        kind: 'hover',
+        x: target.x,
+        y: target.y,
+        name: target.accessibleName,
+      });
       return { result: { hovered: true }, untrusted: false };
     }
 
@@ -938,6 +1033,12 @@ export class ToolDispatcher {
     await this.#mouse(tabId, 'mousePressed', target, { button, clickCount });
     await this.#mouse(tabId, 'mouseReleased', target, { button, clickCount });
     await this.#pulseOverlay(tabId, target);
+    await this.#recordGif(tabId, {
+      kind: 'click',
+      x: target.x,
+      y: target.y,
+      name: target.accessibleName,
+    });
     return { result: { clicked: true }, untrusted: false };
   }
 
@@ -1024,19 +1125,161 @@ export class ToolDispatcher {
     await this.#gateOrigin(context, tabId, 'type');
 
     const ref = asString(args['ref']);
-    if (ref !== undefined) {
-      const target = await this.#resolveRef(tabId, ref);
-      await this.#mouse(tabId, 'mouseMoved', target);
-      await this.#mouse(tabId, 'mousePressed', target);
-      await this.#mouse(tabId, 'mouseReleased', target);
-    }
-
     const text = String(args['text'] ?? '');
-    await this.#cdp.sendCommand(tabId, 'Input.insertText', { text });
-    if (args['submit'] === true) {
-      await this.#pressKey(tabId, 'Enter');
+    const prepared = await this.#content(tabId, 'prepare_type', ref === undefined ? {} : { ref });
+    const marker = asString(prepared['marker']);
+
+    try {
+      if (ref !== undefined) {
+        if (prepared['editable'] !== true || marker === undefined) {
+          this.#throwTypeTargetError(ref, asString(prepared['reason']));
+        }
+        const focused = await this.#ensureTypeFocus(tabId, marker, prepared);
+        if (!focused) {
+          throw new ToolError(
+            TabPilotErrorCode.INVALID_ARGS,
+            'could not focus the text field, so typing would be dropped',
+            'Click the composer so the caret is inside it, or pass a ref on the contenteditable itself, then retry',
+          );
+        }
+      }
+
+      const canVerify = marker !== undefined && prepared['editable'] === true;
+      const before = asString(prepared['text']) ?? '';
+      let method: 'insertText' | 'keyEvents' | 'execCommand' = 'insertText';
+      await this.#cdp.sendCommand(tabId, 'Input.insertText', { text });
+
+      let verified = false;
+      if (canVerify) {
+        verified = textLanded(before, await this.#readTypeText(tabId, marker), text);
+        if (!verified && text !== '') {
+          method = 'keyEvents';
+          await this.#content(tabId, 'focus_type_target', { marker });
+          await this.#typeCharacters(tabId, text);
+          verified = textLanded(before, await this.#readTypeText(tabId, marker), text);
+        }
+        if (!verified && text !== '') {
+          method = 'execCommand';
+          await this.#content(tabId, 'focus_type_target', { marker });
+          const execed = await this.#content(tabId, 'exec_type', { marker, text });
+          verified = textLanded(before, asString(execed['text']) ?? '', text);
+        }
+      }
+
+      if (args['submit'] === true) {
+        await this.#pressKey(tabId, 'Enter');
+      }
+
+      const password = prepared['password'] === true;
+      await this.#recordGif(tabId, {
+        kind: 'type',
+        x: asNumber(prepared['x']) ?? 0,
+        y: asNumber(prepared['y']) ?? 0,
+        password,
+        ...(password ? {} : { text }),
+      });
+
+      const result: Record<string, unknown> = {
+        typed: true,
+        verified: canVerify ? verified : false,
+        method,
+      };
+      if (result['verified'] !== true) {
+        result['warning'] = canVerify
+          ? 'The field does not contain the typed text. Focus the composer and retry.'
+          : 'No editable element is focused, so the typed text could not be verified.';
+      }
+      return { result, untrusted: false };
+    } finally {
+      if (marker !== undefined) {
+        try {
+          await this.#content(tabId, 'clear_type_target', { marker });
+        } catch {
+          // The marker only exists so this call can find the editor again.
+        }
+      }
     }
-    return { result: { typed: true }, untrusted: false };
+  }
+
+  #throwTypeTargetError(ref: string, reason: string | undefined): never {
+    if (reason === 'missing') {
+      throw new ToolError(
+        TabPilotErrorCode.NOT_FOUND,
+        `ref not found: ${ref}`,
+        'Call read_page or find again — the ref may be stale',
+      );
+    }
+    throw new ToolError(
+      TabPilotErrorCode.NOT_FOUND,
+      `ref ${ref} has no editable field`,
+      'Pass a ref on the input, textarea, or contenteditable, or on a wrapper that contains one',
+    );
+  }
+
+  /**
+   * `element.focus()`, then a real click at the centre when that did not stick.
+   * The whole sequence is tried twice before giving up.
+   */
+  async #ensureTypeFocus(
+    tabId: number,
+    marker: string,
+    initial: Record<string, unknown>,
+  ): Promise<boolean> {
+    if (await this.#focusTypeAttempt(tabId, marker, initial)) {
+      return true;
+    }
+    const again = await this.#content(tabId, 'focus_type_target', { marker });
+    return this.#focusTypeAttempt(tabId, marker, again);
+  }
+
+  async #focusTypeAttempt(
+    tabId: number,
+    marker: string,
+    state: Record<string, unknown>,
+  ): Promise<boolean> {
+    if (state['focused'] === true) {
+      return true;
+    }
+    const point = typePoint(state);
+    await this.#mouse(tabId, 'mouseMoved', point);
+    await this.#mouse(tabId, 'mousePressed', point);
+    await this.#mouse(tabId, 'mouseReleased', point);
+    const afterClick = await this.#content(tabId, 'focus_type_target', { marker });
+    return afterClick['focused'] === true;
+  }
+
+  async #readTypeText(tabId: number, marker: string): Promise<string> {
+    const response = await this.#content(tabId, 'read_type_target', { marker });
+    return asString(response['text']) ?? '';
+  }
+
+  async #typeCharacters(tabId: number, text: string): Promise<void> {
+    for (const char of text) {
+      const stroke = keyStrokeFor(char);
+      const base: Record<string, unknown> = {
+        key: stroke.key,
+        code: stroke.code,
+        windowsVirtualKeyCode: stroke.keyCode,
+        nativeVirtualKeyCode: stroke.keyCode,
+        modifiers: 0,
+      };
+      await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        ...base,
+        text: stroke.text,
+        unmodifiedText: stroke.text,
+      });
+      await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', {
+        type: 'char',
+        ...base,
+        text: stroke.text,
+        unmodifiedText: stroke.text,
+      });
+      await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        ...base,
+      });
+    }
   }
 
   async #key(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
@@ -1047,6 +1290,7 @@ export class ToolDispatcher {
       throw invalidArgs('key is required');
     }
     await this.#pressKey(tabId, chord);
+    await this.#recordGif(tabId, { kind: 'key', key: chord });
     return { result: { pressed: true }, untrusted: false };
   }
 
@@ -1099,6 +1343,12 @@ export class ToolDispatcher {
       deltaY,
       button: 'none',
       buttons: 0,
+    });
+    await this.#recordGif(tabId, {
+      kind: 'scroll',
+      direction,
+      x: point.x,
+      y: point.y,
     });
     return { result: { scrolled: true }, untrusted: false };
   }
@@ -1267,8 +1517,9 @@ export class ToolDispatcher {
     await this.#gateOrigin(context, tabId, 'file_upload');
 
     const ref = asString(args['ref']);
-    if (ref === undefined) {
-      throw invalidArgs('ref is required');
+    const selector = asString(args['selector']);
+    if (ref === undefined && selector === undefined) {
+      throw invalidArgs('ref or selector is required');
     }
     const paths = Array.isArray(args['paths'])
       ? args['paths'].filter((path): path is string => typeof path === 'string')
@@ -1277,22 +1528,140 @@ export class ToolDispatcher {
       throw invalidArgs('paths is required');
     }
 
-    const target = await this.#resolveRef(tabId, ref);
-    await this.#cdp.sendCommand(tabId, 'DOM.getDocument', { depth: -1, pierce: true });
-    const location = asRecord(
-      await this.#cdp.sendCommand(tabId, 'DOM.getNodeForLocation', {
-        x: Math.round(target.x),
-        y: Math.round(target.y),
-        includeUserAgentShadowDOM: false,
-      }),
-    );
-    const nodeId = asNumber(location?.['nodeId']);
-    if (nodeId === undefined) {
-      throw invalidArgs(`ref ${ref} does not point at a file input`);
+    const resolved = await this.#content(tabId, 'resolve_file_input', {
+      ...(ref === undefined ? {} : { ref }),
+      ...(selector === undefined ? {} : { selector }),
+    });
+
+    if (resolved['found'] === true) {
+      const marker = asString(resolved['marker']);
+      const via = asString(resolved['via']);
+      try {
+        if (marker === undefined || !isFileInputVia(via)) {
+          throw invalidArgs('file input resolution failed');
+        }
+        const node = await this.#fileInputNode(tabId, marker);
+        await this.#cdp.sendCommand(tabId, 'DOM.setFileInputFiles', { files: paths, ...node });
+        return { result: { uploaded: true, via }, untrusted: false };
+      } finally {
+        await this.#clearFileInputMarker(tabId, marker);
+      }
     }
 
-    await this.#cdp.sendCommand(tabId, 'DOM.setFileInputFiles', { files: paths, nodeId });
-    return { result: { uploaded: true }, untrusted: false };
+    if (selector !== undefined) {
+      throw invalidArgs(`selector ${selector} did not match a file input`);
+    }
+    if (ref === undefined) {
+      throw invalidArgs('ref or selector is required');
+    }
+
+    await this.#uploadViaFileChooser(tabId, ref, paths);
+    return { result: { uploaded: true, via: 'file-chooser' }, untrusted: false };
+  }
+
+  async #fileInputNode(
+    tabId: number,
+    marker: string,
+  ): Promise<{ backendNodeId: number } | { nodeId: number }> {
+    const evaluated = asRecord(
+      await this.#cdp.sendCommand(tabId, 'Runtime.evaluate', {
+        expression: fileInputLookupExpression(marker),
+        returnByValue: false,
+      }),
+    );
+    const objectId = asString(asRecord(evaluated?.['result'])?.['objectId']);
+    if (objectId === undefined) {
+      throw invalidArgs('file input could not be resolved to a DOM node');
+    }
+
+    try {
+      const described = asRecord(
+        await this.#cdp.sendCommand(tabId, 'DOM.describeNode', { objectId, pierce: true }),
+      );
+      const backendNodeId = asNumber(asRecord(described?.['node'])?.['backendNodeId']);
+      if (backendNodeId !== undefined) {
+        return { backendNodeId };
+      }
+
+      const requested = asRecord(
+        await this.#cdp.sendCommand(tabId, 'DOM.requestNode', { objectId }),
+      );
+      const nodeId = asNumber(requested?.['nodeId']);
+      if (nodeId === undefined) {
+        throw invalidArgs('file input could not be resolved to a DOM node');
+      }
+      return { nodeId };
+    } finally {
+      try {
+        await this.#cdp.sendCommand(tabId, 'Runtime.releaseObject', { objectId });
+      } catch (cause) {
+        this.#logger(`Runtime.releaseObject failed: ${messageOf(cause)}`);
+      }
+    }
+  }
+
+  /**
+   * No file input was associated with the ref. Intercept the native chooser,
+   * click the ref, and set files on the backend node Chrome reports. Intercept
+   * is always turned back off.
+   */
+  async #uploadViaFileChooser(tabId: number, ref: string, paths: string[]): Promise<void> {
+    let intercepting = false;
+    try {
+      await this.#cdp.sendCommand(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
+      intercepting = true;
+      const wait = await this.#cdp.waitForEvent(
+        tabId,
+        'Page.fileChooserOpened',
+        this.#fileChooserTimeoutMs,
+      );
+      try {
+        const target = await this.#resolveRef(tabId, ref);
+        await this.#mouse(tabId, 'mouseMoved', target);
+        await this.#mouse(tabId, 'mousePressed', target);
+        await this.#mouse(tabId, 'mouseReleased', target);
+        const params = await wait.promise;
+        const backendNodeId = asNumber(params['backendNodeId']);
+        if (backendNodeId === undefined) {
+          throw invalidArgs(`ref ${ref} opened a file chooser without a file input`);
+        }
+        await this.#cdp.sendCommand(tabId, 'DOM.setFileInputFiles', {
+          files: paths,
+          backendNodeId,
+        });
+      } catch (cause) {
+        wait.cancel();
+        if (isFileChooserTimeout(cause)) {
+          throw invalidArgs(
+            `no file input found for ref ${ref} and no file chooser opened`,
+          );
+        }
+        throw cause;
+      }
+    } finally {
+      if (intercepting) {
+        try {
+          await this.#cdp.sendCommand(tabId, 'Page.setInterceptFileChooserDialog', {
+            enabled: false,
+          });
+        } catch (cause) {
+          this.#logger(
+            `Page.setInterceptFileChooserDialog disable failed: ${messageOf(cause)}`,
+          );
+        }
+      }
+    }
+  }
+
+  async #clearFileInputMarker(tabId: number, marker: string | undefined): Promise<void> {
+    if (marker === undefined) {
+      return;
+    }
+    try {
+      await this.#content(tabId, 'clear_file_input', { marker });
+    } catch (cause) {
+      this.#logger(`clearing file input marker failed: ${messageOf(cause)}`);
+    }
   }
 
   async #uploadImage(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
@@ -1380,10 +1749,45 @@ export class ToolDispatcher {
     if (action !== 'start' && action !== 'stop' && action !== 'export') {
       throw invalidArgs('gif_record action must be start, stop or export');
     }
+    const options = readGifRecordOptions(args);
+    if (!options.ok) {
+      throw invalidArgs(options.message);
+    }
 
-    const response = asRecord(
-      await this.#offscreenMessage({ type: 'gif_record', action, tabId }),
-    );
+    if (action === 'stop') {
+      await this.#pushGifFrame(tabId);
+    }
+
+    const message: Record<string, unknown> = {
+      type: 'gif_record',
+      action,
+      tabId,
+    };
+    // Start stores the resolved defaults. Later calls change a field only when the caller set it.
+    const sendDefaults = action === 'start';
+    if (sendDefaults || typeof args['showClicks'] === 'boolean') {
+      message['showClicks'] = options.options.showClicks;
+    }
+    if (sendDefaults || typeof args['showLabels'] === 'boolean') {
+      message['showLabels'] = options.options.showLabels;
+    }
+    if (sendDefaults || args['quality'] !== undefined) {
+      message['quality'] = options.options.quality;
+    }
+    if (sendDefaults || args['maxWidth'] !== undefined) {
+      message['maxWidth'] = options.options.maxWidth;
+    }
+    if (options.options.fps !== undefined) {
+      message['fps'] = options.options.fps;
+    }
+    if (options.options.delayMs !== undefined) {
+      message['delayMs'] = options.options.delayMs;
+    }
+    if (action === 'export') {
+      message['actions'] = this.#gifLog.list(tabId).map((entry) => ({ ...entry }));
+    }
+
+    const response = asRecord(await this.#offscreenMessage(message));
     if (response?.['ok'] !== true) {
       throw new ToolError(
         TabPilotErrorCode.INTERNAL_ERROR,
@@ -1393,8 +1797,10 @@ export class ToolDispatcher {
     }
 
     if (action === 'start') {
+      this.#gifLog.begin(tabId);
       this.#recording.add(tabId);
-    } else if (action === 'stop') {
+      await this.#pushGifFrame(tabId);
+    } else {
       this.#recording.delete(tabId);
     }
 
@@ -1406,7 +1812,7 @@ export class ToolDispatcher {
       const data = asString(response['dataBase64']);
       const downloads = this.#chrome.downloads;
       if (data !== undefined && downloads?.download !== undefined) {
-        const filename = `tabpilot/recording-${this.#now()}.gif`;
+        const filename = gifExportFilename(options.options.filename, this.#now());
         try {
           await downloads.download({
             url: `data:image/gif;base64,${data}`,
@@ -1421,6 +1827,86 @@ export class ToolDispatcher {
     }
 
     return { result, untrusted: true };
+  }
+
+  async #recordGif(tabId: number, draft: GifActionDraft): Promise<void> {
+    if (!this.#recording.has(tabId)) {
+      return;
+    }
+    const action = this.#gifLog.record(tabId, draft, this.#now());
+    if (action === undefined) {
+      return;
+    }
+    await this.#pushGifFrame(tabId, action);
+  }
+
+  /** Best-effort viewport frame. A failed capture does not fail the tool that triggered it. */
+  async #captureGifFrame(tabId: number): Promise<
+    | {
+        dataBase64: string;
+        cssWidth: number;
+        cssHeight: number;
+      }
+    | undefined
+  > {
+    try {
+      const metrics = asRecord(await this.#cdp.sendCommand(tabId, 'Page.getLayoutMetrics', {}));
+      const viewport = asRecord(metrics?.['cssVisualViewport']);
+      const content = asRecord(metrics?.['cssContentSize']);
+      const pageX = asNumber(viewport?.['pageX']) ?? 0;
+      const pageY = asNumber(viewport?.['pageY']) ?? 0;
+      const cssWidth = asNumber(viewport?.['clientWidth']) ?? asNumber(content?.['width']) ?? 1280;
+      const cssHeight = asNumber(viewport?.['clientHeight']) ?? asNumber(content?.['height']) ?? 720;
+      const capture = asRecord(
+        await this.#cdp.sendCommand(tabId, 'Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 70,
+          fromSurface: true,
+          captureBeyondViewport: false,
+          clip: {
+            x: pageX,
+            y: pageY,
+            width: cssWidth,
+            height: cssHeight,
+            scale: 1,
+          },
+        }),
+      );
+      const data = asString(capture?.['data']);
+      if (data === undefined || data === '') {
+        return undefined;
+      }
+      return { dataBase64: data, cssWidth, cssHeight };
+    } catch (cause) {
+      this.#logger(`gif frame skipped: ${messageOf(cause)}`);
+      return undefined;
+    }
+  }
+
+  async #pushGifFrame(tabId: number, action?: GifAction): Promise<void> {
+    if (!this.#recording.has(tabId) && action === undefined) {
+      return;
+    }
+    const frame = await this.#captureGifFrame(tabId);
+    if (frame === undefined && action === undefined) {
+      return;
+    }
+    try {
+      const response = asRecord(
+        await this.#offscreenMessage({
+          type: 'gif_record',
+          action: 'addFrame',
+          tabId,
+          ...(action === undefined ? {} : { gifAction: action }),
+          ...frame,
+        }),
+      );
+      if (response?.['ok'] !== true) {
+        this.#logger(`gif frame skipped: ${String(response?.['error'] ?? 'offscreen did not accept the frame')}`);
+      }
+    } catch (cause) {
+      this.#logger(`gif frame skipped: ${messageOf(cause)}`);
+    }
   }
 
   async #dialog(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
@@ -1452,6 +1938,47 @@ export class ToolDispatcher {
       result['message'] = wrapUntrustedContent(dialog.message);
     }
     return { result, untrusted: dialog.message !== undefined };
+  }
+
+  async #adopt(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
+    const tabId = asNumber(args['tabId']);
+    const url = asString(args['url']);
+    const title = asString(args['title']);
+    const resolution = await this.#tabGroups.resolveAdopt({
+      ...(tabId === undefined ? {} : { tabId }),
+      ...(args['active'] === true ? { active: true } : {}),
+      ...(url === undefined ? {} : { url }),
+      ...(title === undefined ? {} : { title }),
+    });
+
+    if (resolution.kind === 'ambiguous') {
+      return {
+        result: {
+          adopted: false,
+          message: 'several tabs match — call tabs_adopt again with one tabId',
+          candidates: resolution.candidates.map((candidate) => ({
+            tabId: candidate.tabId,
+            title: wrapUntrustedContent(candidate.title),
+            url: wrapUntrustedContent(candidate.url),
+          })),
+        },
+        untrusted: true,
+      };
+    }
+
+    const tab = resolution.tab;
+    await this.#approvals.requestAdoptApproval({
+      sessionId: context.sessionId,
+      agentName: context.agentName,
+      tabId: tab.tabId,
+      url: tab.url,
+    });
+    return {
+      result: await this.#tabGroups.tabsAdopt(context.sessionId, tab.tabId, true, {
+        agentName: context.agentName,
+      }),
+      untrusted: false,
+    };
   }
 
   // -- batch ----------------------------------------------------------------
