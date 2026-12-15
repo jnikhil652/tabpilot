@@ -327,10 +327,12 @@ export interface ParsedCliToolArgs {
   agent?: string;
   browser?: string;
   readOnly?: boolean;
+  replay?: boolean;
 }
 
 interface ParseState {
   readOnly?: boolean;
+  replay?: boolean;
   session?: string;
   agent?: string;
   browser?: string;
@@ -464,6 +466,10 @@ function parseArgv(argv: readonly string[], spec: ToolArgSpec): ParseState {
       state.readOnly = true;
       continue;
     }
+    if (name === 'replay') {
+      state.replay = true;
+      continue;
+    }
     if (name === 'json' || name === 'args') {
       const taken = takeValue(argv, index, inline, name);
       index = taken.nextIndex;
@@ -562,6 +568,9 @@ export function parseCliToolArgs(toolName: string, argv: readonly string[]): Par
   }
   if (state.readOnly === true) {
     parsed.readOnly = true;
+  }
+  if (state.replay === true) {
+    parsed.replay = true;
   }
   if (state.browser !== undefined) {
     parsed.browser = state.browser;
@@ -680,6 +689,7 @@ export async function runToolCli(
         agentName: parsed.agent ?? 'tabpilot-cli',
         ...(parsed.session === undefined ? {} : { sessionName: parsed.session }),
         ...(parsed.readOnly === true ? { readOnly: true } : {}),
+        ...(parsed.replay === true ? { replay: true } : {}),
         autoStart: options.autoStart ?? true,
         ...(options.defaultTimeoutMs === undefined
           ? {}

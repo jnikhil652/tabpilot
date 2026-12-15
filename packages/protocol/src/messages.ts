@@ -19,6 +19,8 @@ export const HelloMessageSchema = z.object({
   sessionName: z.string().optional(),
   /** Refuse changes for the rest of this session. Cannot be undone by a later hello. */
   readOnly: z.boolean().optional(),
+  /** Save screenshots of this session for `tabpilot replay`. */
+  replay: z.boolean().optional(),
   pid: z.number().int().nonnegative().optional(),
 });
 
@@ -69,6 +71,8 @@ const ToolCallMessageBaseSchema = z.object({
   timeoutMs: z.number().int().positive().optional(),
   /** Added by the daemon for the extension to enforce. */
   policy: PolicySchema.optional(),
+  /** The session asked for replay screenshots. */
+  replay: z.boolean().optional(),
 });
 
 function validateToolCallArgs(
@@ -105,6 +109,8 @@ export type JournalTarget = z.infer<typeof JournalTargetSchema>;
 export const JournalMetaSchema = z.object({
   url: z.string().optional(),
   target: JournalTargetSchema.optional(),
+  /** JPEG of the page as base64, only when the user or session asked for it. */
+  shot: z.string().optional(),
   /** One entry per step of a batch. */
   steps: z
     .array(
@@ -112,6 +118,7 @@ export const JournalMetaSchema = z.object({
         ok: z.boolean(),
         url: z.string().optional(),
         target: JournalTargetSchema.optional(),
+        shot: z.string().optional(),
       }),
     )
     .optional(),

@@ -32,6 +32,7 @@ export const APPROVALS_STORAGE_KEY = 'tabpilot.approvals';
 export const SITE_SETTINGS_STORAGE_KEY = 'tabpilot.siteSettings';
 export const YOLO_MODE_STORAGE_KEY = 'tabpilot.yoloMode';
 export const READ_ONLY_STORAGE_KEY = 'tabpilot.readOnly';
+export const REPLAY_STORAGE_KEY = 'tabpilot.replayShots';
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 
 export type ApprovalDecision = 'allow_once' | 'allow_agent' | 'always' | 'block' | 'deny';
@@ -350,12 +351,16 @@ export class ApprovalManager {
   #panelOpen = false;
   #yoloMode = false;
   #readOnly = false;
+  #replayShots = false;
   readonly #onStorageChanged = (changes: Record<string, { newValue?: unknown }>, area: string): void => {
     if (area === 'local' && changes[YOLO_MODE_STORAGE_KEY] !== undefined) {
       this.#applyYoloMode(changes[YOLO_MODE_STORAGE_KEY]?.newValue === true);
     }
     if (area === 'local' && changes[READ_ONLY_STORAGE_KEY] !== undefined) {
       this.#readOnly = changes[READ_ONLY_STORAGE_KEY]?.newValue === true;
+    }
+    if (area === 'local' && changes[REPLAY_STORAGE_KEY] !== undefined) {
+      this.#replayShots = changes[REPLAY_STORAGE_KEY]?.newValue === true;
     }
   };
 
@@ -382,6 +387,17 @@ export class ApprovalManager {
 
   get readOnly(): boolean {
     return this.#readOnly;
+  }
+
+  /** Save replay screenshots for every session in this profile. Off by default. */
+  get replayShots(): boolean {
+    return this.#replayShots;
+  }
+
+  async setReplayShots(enabled: boolean): Promise<void> {
+    await this.#ensureLoaded();
+    await this.#chrome.storage?.local?.set({ [REPLAY_STORAGE_KEY]: enabled });
+    this.#replayShots = enabled;
   }
 
   /** The user's switch for this browser profile. Agents have no way to change it. */
@@ -763,7 +779,9 @@ export class ApprovalManager {
           APPROVALS_STORAGE_KEY,
           YOLO_MODE_STORAGE_KEY,
           READ_ONLY_STORAGE_KEY,
+          REPLAY_STORAGE_KEY,
         ]);
+        this.#replayShots = raw[REPLAY_STORAGE_KEY] === true;
         this.#readOnly = raw[READ_ONLY_STORAGE_KEY] === true;
         this.#rules = normalizeRules(raw[APPROVALS_STORAGE_KEY]);
         this.#applyYoloMode(raw[YOLO_MODE_STORAGE_KEY] === true);

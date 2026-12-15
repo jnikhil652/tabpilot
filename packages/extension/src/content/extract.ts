@@ -56,3 +56,11 @@ export function pageHasText(doc: Document, text: string): boolean {
     (el) => has(el.getAttribute('aria-label')) || has(el.getAttribute('alt')) || has(el.getAttribute('title')),
   );
 }
+
+/** Also looks inside open shadow roots, where many login forms live. */
+export function hasPasswordField(root: Document | ShadowRoot): boolean {
+  if (root.querySelector('input[type="password" i]') !== null) return true;
+  return [...root.querySelectorAll('*')].some(
+    (el) => el.shadowRoot !== null && hasPasswordField(el.shadowRoot),
+  );
+}

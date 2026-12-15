@@ -36,6 +36,10 @@ The TabPilot developer does not receive, sell or share your data.
   name of each button or field used, by your agent or by you while you record a
   flow. Text typed into pages is left out, and secret-looking address values
   are removed. A file is deleted after 14 days without use.
+- Replay screenshots, next to the journal, only if you or your agent turn them
+  on. They can show text typed into pages. Pages with a password field are
+  skipped. They are deleted with the journal.
+- Your site rules, in `~/.tabpilot/rules.json`.
 - Flows you save, in `~/.tabpilot/flows`.
 - Files you export, such as recordings, in your downloads folder.
 
@@ -44,7 +48,8 @@ files you exported.
 
 ## Your controls
 
-Each new site needs your approval unless you turn approvals off. You can block
+Each new site needs your approval unless you turn approvals off. Read-only mode
+and site rules limit what agents may do. You can block
 sites, stop all agents at once, and review activity in the side panel.
 
 ## Contact

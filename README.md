@@ -143,6 +143,16 @@ flow's name, inputs, and description.
 See the [saved-flow guide](docs/phases/phase-5-saved-flows.md) for the CLI and JSON
 definition format.
 
+## Limits you control
+
+- **Read-only mode** lets agents look but not click or type.
+- **Site rules** block a site, make it read-only, or ask every time, down to a button name.
+- **Account check** stops an agent that is signed in to the wrong account.
+- **Handoff** gives you the tab for a login code or CAPTCHA, then lets the agent go on.
+- **Replay** shows everything a session did as a local page.
+
+See [trust and control](docs/phases/phase-6-trust.md).
+
 ## Tools
 
 CLI subcommands are the primary tool names. MCP uses the same names when it is enabled. Call `tabs_context` first. Page-authored text comes back inside `<untrusted-page-content>` with `_meta.untrusted: true`. Screenshots and other bulky results return a handle; `fetch_handle` (or `tabpilot fetch <handle>`) reads the bytes from the daemon. Handles are session-scoped and expire after 10 minutes.

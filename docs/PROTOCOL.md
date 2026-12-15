@@ -290,6 +290,7 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `get_page_text` | `{ cursor? , maxChars? }` | `{ text, next? }` — main text plus a cursor |
 | `form_input` | `{ ref, value? , checked? , selected? }` | `{ set: true }` — fires `input` and `change` |
 | `flow_step` | `{ tabId, expectedOrigin, action: "click"\|"fill", role, name, text? }` | `{ performed: true, action }` — requires a single current role/name match and a matching HTTP(S) origin. `text` is required for fill, which replaces the form value. Uses the normal site and high-risk approvals. |
+| `handoff` | `{ tabId, reason, text?, url?, timeoutMs? }` | `{ resumedBy: "user"\|"condition", url }` — the user works in the tab until they press Done or the condition appears. Default 5 minutes, at most 10. |
 | `flow_step` (read) | `{ tabId, expectedOrigin, action: "check", role, name, wait? }` or `{ …, action: "extract", role, name, as?: "text"\|"table" }` or `{ …, action: "extract", pattern }` | `check`: `{ performed, action, count, suggestions? }` (up to three close matches). `extract`: `{ performed, action, value }`. Neither clicks nor types. Both results are untrusted page content. |
 | `eval_js` | `{ expression }` | `{ value }` — off by default on sensitive sites. Refused scripts that read `document.cookie` or password fields come back `INVALID_ARGS` (best effort) |
 | `console` | `{ pattern? , limit? }` | `{ messages: [{ level, text, ts, url? }] }` — ring buffer, `pattern` is a regex |
@@ -408,3 +409,13 @@ Typed values are never part of either.
 A `click` with a `ref` waits (up to about a second) until the element stops moving
 and nothing covers it. If something still covers it, `click` goes ahead and adds a
 `warning`; a `flow_step` click is refused instead.
+
+## Policy
+
+The daemon reads `rules.json` on every call. It refuses changes in read-only
+sessions and adds `policy` (read-only and rules) to each `tool_call`. The
+extension checks it against the current page, also for each batch step. Refusals
+are `POLICY_DENIED`; calls to a tab the user is working in are `HANDOFF_ACTIVE`.
+A client sets `readOnly` or `replay` in `hello`, and neither can be unset for that
+session. With `replay`, the extension adds a JPEG to `_meta.journal.shot`, which
+the daemon stores and removes from the reply.

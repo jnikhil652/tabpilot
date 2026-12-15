@@ -31,6 +31,8 @@ import {
 import { buildDraft, finishDraft, isDraft } from './flow-draft.js';
 import { readSessionRun } from './journal.js';
 import { runMcpServer } from './mcp.js';
+import { getRunsDir } from './paths.js';
+import { deleteRun, renderReplay } from './replay.js';
 import { getRulesPath, readRules } from './rules.js';
 import { bindFlow, fixFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
@@ -60,6 +62,7 @@ Usage:
   tabpilot uninstall [options]  remove the integration (keeps the binary)
   tabpilot fetch <handle>       fetch a large result stored by the daemon
   tabpilot flow list            list installed saved flows
+  tabpilot replay <session>     make a local page of what a session did; --delete removes it
   tabpilot rules                check and show your site rules (~/.tabpilot/rules.json)
   tabpilot flow draft <name> --session <name>   draft a flow from what a session did
   tabpilot flow save <file>     validate and install one flow or finished draft
@@ -266,6 +269,33 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     case 'fetch': {
       return runToolCli('fetch_handle', rest);
+    }
+    case 'replay': {
+      const [session, ...flags] = rest;
+      try {
+        if (session === undefined || session.startsWith('--'))
+          throw new Error('usage: tabpilot replay <session> [--out <file> | --delete]');
+        const run = readSessionRun(session);
+        if (run.length === 0) throw new Error(`no recorded actions for session "${session}"`);
+        if (flags[0] === '--delete' && flags.length === 1) {
+          deleteRun(run[0]!.sessionId, getRunsDir());
+          process.stdout.write(`${JSON.stringify({ ok: true, deleted: run[0]!.sessionId })}\n`);
+          return 0;
+        }
+        if (flags.length > 0 && (flags[0] !== '--out' || flags.length !== 2))
+          throw new Error(`invalid replay option ${flags[0]}`);
+        const file = path.resolve(flags[1] ?? path.join(getRunsDir(), `${run[0]!.sessionId}.html`));
+        fs.writeFileSync(file, renderReplay(run, getRunsDir()), { mode: 0o600 });
+        process.stdout.write(
+          `${JSON.stringify({ ok: true, file, actions: run.length, screenshots: run.filter((e) => e.shot !== undefined).length })}\n`,
+        );
+        return 0;
+      } catch (cause) {
+        process.stderr.write(
+          `${JSON.stringify({ ok: false, error: cause instanceof Error ? cause.message : String(cause) })}\n`,
+        );
+        return 1;
+      }
     }
     case 'rules': {
       const file = getRulesPath();

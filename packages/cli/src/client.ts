@@ -61,6 +61,8 @@ export interface DaemonClientOptions {
   /** Optional `TABPILOT_SESSION`-style session name. */
   /** Refuse changes in this session. Defaults to `TABPILOT_READ_ONLY=1`. */
   readOnly?: boolean;
+  /** Save screenshots for `tabpilot replay`. Defaults to `TABPILOT_REPLAY=1`. */
+  replay?: boolean;
   sessionName?: string;
   /** Spawn the daemon when the socket is absent. Default true. */
   autoStart?: boolean;
@@ -567,6 +569,7 @@ export class DaemonClient {
   readonly agentName: string;
   readonly sessionName?: string;
   readonly readOnly: boolean;
+  readonly replay: boolean;
 
   private readonly autoStart: boolean;
   private readonly startTimeoutMs: number;
@@ -588,6 +591,8 @@ export class DaemonClient {
     this.socketPath = options.socketPath ?? getSocketPath();
     this.agentName = options.agentName ?? 'tabpilot-cli';
     this.sessionName = options.sessionName;
+    this.replay =
+      options.replay === true || /^(1|true)$/i.test(process.env['TABPILOT_REPLAY'] ?? '');
     this.readOnly =
       options.readOnly === true || /^(1|true)$/i.test(process.env['TABPILOT_READ_ONLY'] ?? '');
     this.autoStart = options.autoStart ?? true;
@@ -948,6 +953,9 @@ export class DaemonClient {
     }
     if (this.readOnly) {
       hello['readOnly'] = true;
+    }
+    if (this.replay) {
+      hello['replay'] = true;
     }
 
     return new Promise<DaemonHelloAck>((resolve, reject) => {

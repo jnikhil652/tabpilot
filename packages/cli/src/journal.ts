@@ -33,9 +33,12 @@ const JournalEntrySchema = z.object({
   /** Size of the result handed to the agent. */
   resultBytes: z.number(),
   error: z.string().optional(),
+  /** File name inside `runs/<sessionId>/`. */
+  shot: z.string().optional(),
 });
 export type JournalEntry = z.infer<typeof JournalEntrySchema>;
 
+/** `shot` is the image itself here; the entry keeps only its file name. */
 export interface JournalInput extends Omit<JournalEntry, 'ts' | 'surface'> {
   surface?: JournalEntry['surface'];
 }
@@ -45,6 +48,7 @@ const SESSION_FILE = /^[A-Za-z0-9_-]{1,80}$/;
 export class Journal {
   private readonly dir: string;
   private readonly now: () => number;
+  private shots = 0;
 
   constructor(options: { dir?: string; now?: () => number } = {}) {
     this.dir = options.dir ?? getRunsDir();
@@ -52,7 +56,7 @@ export class Journal {
   }
 
   /** Never throws: a journal problem must not break a tool call. */
-  log(input: JournalInput): void {
+  log({ shot, ...input }: JournalInput): void {
     try {
       if (!SESSION_FILE.test(input.sessionId)) return;
       const entry: JournalEntry = {
@@ -66,6 +70,12 @@ export class Journal {
           : { target: { ...input.target, href: redactUrl(input.target.href) } }),
       };
       ensurePrivateDir(this.dir);
+      if (shot !== undefined) {
+        this.shots += 1;
+        const folder = ensurePrivateDir(path.join(this.dir, input.sessionId));
+        entry.shot = `${this.now()}-${this.shots}.jpg`;
+        fs.writeFileSync(path.join(folder, entry.shot), Buffer.from(shot, 'base64'), { mode: 0o600 });
+      }
       fs.appendFileSync(
         path.join(this.dir, `${input.sessionId}.jsonl`),
         `${JSON.stringify(entry)}\n`,
@@ -85,7 +95,11 @@ export class Journal {
       if (!name.endsWith('.jsonl')) continue;
       const file = path.join(this.dir, name);
       try {
-        if (this.now() - fs.statSync(file).mtimeMs > JOURNAL_TTL_MS) fs.rmSync(file);
+        if (this.now() - fs.statSync(file).mtimeMs > JOURNAL_TTL_MS) {
+          fs.rmSync(file);
+          fs.rmSync(`${file.slice(0, -'.jsonl'.length)}.html`, { force: true });
+          fs.rmSync(file.slice(0, -'.jsonl'.length), { recursive: true, force: true });
+        }
       } catch {
         // Another process may have removed it first.
       }

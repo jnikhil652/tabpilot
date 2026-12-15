@@ -22,6 +22,7 @@ import {
   isUrlBlocked,
   JournalTargetSchema,
   evaluatePolicy,
+  isWriteCall,
   HANDOFF_DEFAULT_TIMEOUT_MS,
   PolicySchema,
   TabPilotErrorCode,
@@ -68,6 +69,8 @@ const NETWORK_IDLE_QUIET_MS = 500;
 const WAIT_POLL_MS = 200;
 /** How long a flow step waits for its target while the previous step's page loads. */
 const FLOW_TARGET_WAIT_MS = 5_000;
+/** Replay screenshots are taken after these; changes get one before. */
+const SHOT_AFTER: ReadonlySet<ToolName> = new Set<ToolName>(['navigate', 'wait_for', 'read_page']);
 const HANDOFF_POLL_MS = 1_000;
 const CLICK_SETTLE_MS = 50;
 /** Give up after about a second, for example on an element that never stops moving. */
@@ -86,6 +89,8 @@ export interface ToolContext {
   sessionId: string;
   agentName: string;
   policy?: Policy;
+  /** Save screenshots for `tabpilot replay`. */
+  replay?: boolean;
 }
 
 interface FlowPointerGuard {
@@ -157,6 +162,7 @@ export function isSupersededNewTabEvent(
 }
 
 interface WebNavigationApi {
+  getAllFrames?(details: { tabId: number }): Promise<{ frameId: number }[] | null>;
   onCompleted?: {
     addListener(listener: (details: WebNavigationDetails) => void): void;
     removeListener?(listener: (details: WebNavigationDetails) => void): void;
@@ -558,8 +564,12 @@ export class ToolDispatcher {
         sessionId: call.sessionId,
         agentName: call.agentName ?? 'unknown-agent',
         ...(call.policy === undefined ? {} : { policy: PolicySchema.parse(call.policy) }),
+        ...(call.replay === true ? { replay: true } : {}),
       });
-      const journal = outcome.journal ?? (await this.#describe(asNumber(args['tabId']), undefined));
+      const journal = {
+        ...(await this.#describe(asNumber(args['tabId']), undefined)),
+        ...outcome.journal,
+      };
       return {
         type: 'tool_result',
         id: call.id,
@@ -592,6 +602,56 @@ export class ToolDispatcher {
 
     await this.#enforcePolicy(tool, args, context);
 
+    const tabId = asNumber(args['tabId']);
+    const replay =
+      tabId !== undefined && (context.replay === true || this.#approvals.replayShots);
+    if (!replay) return this.#run(tool, args, context);
+    // Before a change, to show what it acted on; after a page load or a read.
+    const before = isWriteCall(tool, args) ? await this.#replayShot(tabId) : undefined;
+    const outcome = await this.#run(tool, args, context);
+    const shot = before ?? (SHOT_AFTER.has(tool) ? await this.#replayShot(tabId) : undefined);
+    return shot === undefined
+      ? outcome
+      : { ...outcome, journal: { ...outcome.journal, shot } };
+  }
+
+  /** Best effort, and never on a page with a password field. */
+  async #replayShot(tabId: number): Promise<string | undefined> {
+    try {
+      const frames = (await this.#chrome.webNavigation?.getAllFrames?.({ tabId })) ?? [
+        { frameId: 0 },
+      ];
+      const send = this.#tabs().sendMessage;
+      const answers = await Promise.all(
+        frames.map(async ({ frameId }) => {
+          try {
+            return asRecord(
+              await send?.call(this.#chrome.tabs, tabId, { type: 'has_password' }, { frameId }),
+            );
+          } catch {
+            return undefined; // A frame that cannot run scripts.
+          }
+        }),
+      );
+      if (answers[0]?.['ok'] !== true || answers.some((a) => a?.['found'] === true))
+        return undefined;
+      const capture = asRecord(
+        await this.#cdp.sendCommand(tabId, 'Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 50,
+        }),
+      );
+      return asString(capture?.['data']);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #run(
+    tool: ToolName,
+    args: Record<string, unknown>,
+    context: ToolContext,
+  ): Promise<ToolOutcome> {
     switch (tool) {
       case 'tabs_context':
         return { result: await this.#tabGroups.tabsContext(context.sessionId), untrusted: false };
@@ -2431,11 +2491,12 @@ export class ToolDispatcher {
           context,
         );
         results.push(outcome.result);
-        const { url, target } = outcome.journal ?? {};
+        const { url, target, shot } = outcome.journal ?? {};
         journalSteps.push({
           ok: true,
           ...(url === undefined ? {} : { url }),
           ...(target === undefined ? {} : { target }),
+          ...(shot === undefined ? {} : { shot }),
         });
       } catch (cause) {
         results.push(toErrorPayload(cause));

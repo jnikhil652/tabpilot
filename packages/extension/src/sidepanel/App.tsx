@@ -62,6 +62,7 @@ interface RecordingSummary {
 
 interface PanelState {
   readOnly: boolean;
+  replayShots: boolean;
   recording?: RecordingSummary;
   killSwitchActive: boolean;
   yoloMode: boolean;
@@ -101,6 +102,7 @@ const EMPTY_STATE: PanelState = {
   killSwitchActive: false,
   yoloMode: false,
   readOnly: false,
+  replayShots: false,
   native: { connected: false, reconnectAttempt: 0, queued: 0 },
   identity: { loaded: false },
   sessions: [],
@@ -315,6 +317,7 @@ function parseState(value: unknown): PanelState {
     killSwitchActive: asBoolean(value['killSwitchActive']) ?? false,
     yoloMode: asBoolean(value['yoloMode']) ?? false,
     readOnly: asBoolean(value['readOnly']) ?? false,
+    replayShots: asBoolean(value['replayShots']) ?? false,
     native: {
       connected: asBoolean(native['connected']) ?? false,
       reconnectAttempt: asNumber(native['reconnectAttempt']) ?? 0,
@@ -709,6 +712,14 @@ export function App() {
     }
   };
 
+  const toggleReplay = async (): Promise<void> => {
+    const enabled = !state.replayShots;
+    const response = await send({ type: 'set_replay_shots', enabled });
+    if (!fail(response, 'Could not change replay screenshots')) {
+      setState((current) => ({ ...current, replayShots: enabled }));
+    }
+  };
+
   const toggleReadOnly = async (): Promise<void> => {
     const enabled = !state.readOnly;
     const response = await send({ type: 'set_read_only', enabled });
@@ -1016,6 +1027,7 @@ export function App() {
       {tab === 'settings' ? (
         <section class="panel settings-panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
           <div class="card"><div class="setting-heading"><div><h3>Read-only mode</h3><p class="meta">Agents can open and read pages in this profile, but not click, type, upload or run scripts.</p></div><button type="button" class="switch" role="switch" aria-label="Read-only mode" aria-checked={state.readOnly} onClick={() => { void toggleReadOnly(); }}><span /></button></div></div>
+          <div class="card"><div class="setting-heading"><div><h3>Replay screenshots</h3><p class="meta">Save a picture of each step on this computer for <code>tabpilot replay</code>. They can show what was typed. Pages with a password field are skipped. Deleted after 14 days.</p></div><button type="button" class="switch" role="switch" aria-label="Replay screenshots" aria-checked={state.replayShots} onClick={() => { void toggleReplay(); }}><span /></button></div></div>
           <div class="card"><div class="setting-heading"><div><h3>YOLO Mode</h3><p class="meta">Auto-approves non-blocked sites &amp; actions. Blocklist, password redaction, and kill switch stay active.</p></div><button type="button" class="switch" role="switch" aria-label="YOLO Mode" aria-checked={state.yoloMode} onClick={() => { void toggleYolo(); }}><span /></button></div></div>
           <div class="card">
             <h3>Browser alias</h3>

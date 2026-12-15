@@ -134,6 +134,21 @@ tabpilot flow run <name> --input '{"title":"Hello"}' --session <name> --agent <a
 - **Inputs on the command line** can stay in shell history. Do not pass the
   user's real passwords unless they ask.
 
+## Limits and handoff
+
+- **`POLICY_DENIED`:** the user's read-only mode, site rule or account check refused
+  the call. Stop and tell them. Never work around it with a script, another tool,
+  another session or another browser, and never edit `~/.tabpilot/rules.json`
+  unless they ask for that change.
+- **Look, don't touch:** add `--read-only` when the user only wants something read.
+  It lasts for the whole session.
+- **Only the user can do it** (login code, CAPTCHA, payment, passkey):
+  `tabpilot handoff "<what to do>" --tab-id <id> --session <name>`, with `--url` or
+  `--text` for the page that shows it is done. Your command waits up to 5 minutes.
+  `HANDOFF_ACTIVE` means the user is in that tab.
+- **Show what you did:** `tabpilot replay <session>` makes a local page. Add
+  `--replay` to a session for screenshots only if the user wants them.
+
 ## Prefer refs
 
 `read_page` returns a compact accessibility tree with `ref_N` ids. `find` ranks elements by role, name, text, placeholder, or label and returns refs. Click, type, hover, drag, scroll, and `form_input` should use those refs.

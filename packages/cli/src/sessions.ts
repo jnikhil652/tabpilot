@@ -112,6 +112,8 @@ export interface AgentSession {
   sessionName?: string;
   /** Set once by the client; stays for the life of the session. */
   readOnly?: boolean;
+  /** Screenshots are saved for `tabpilot replay`. */
+  replay?: boolean;
   /** Chrome tab-group title, e.g. `Codex · a3f`. */
   tabGroupLabel: string;
   tabGroupColor: TabGroupColor;

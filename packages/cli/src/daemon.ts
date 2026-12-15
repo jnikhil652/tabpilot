@@ -592,6 +592,9 @@ export class TabPilotDaemon {
     if (hello.readOnly === true) {
       session.readOnly = true;
     }
+    if (hello.replay === true) {
+      session.replay = true;
+    }
     peer.role = 'client';
     peer.sessionId = session.sessionId;
     this.clients.set(session.sessionId, peer);
@@ -1352,6 +1355,7 @@ export class TabPilotDaemon {
         tool,
         args,
         ...(Object.keys(policy).length === 0 ? {} : { policy }),
+        ...(this.sessions.getSession(record.sessionId)?.replay === true ? { replay: true } : {}),
       });
     });
   }
@@ -1519,6 +1523,7 @@ export class TabPilotDaemon {
       ok: payload.ok,
       ...(record.journal?.url === undefined ? {} : { url: record.journal.url }),
       ...(record.journal?.target === undefined ? {} : { target: record.journal.target }),
+      ...(record.journal?.shot === undefined ? {} : { shot: record.journal.shot }),
       ...(payload.ok ? {} : { error: payload.error?.code ?? 'ERROR' }),
     });
   }
