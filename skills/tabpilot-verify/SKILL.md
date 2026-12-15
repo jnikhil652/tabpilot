@@ -43,7 +43,7 @@ Say plainly:
 - **Checked:** the steps, and the URL
 - **Result:** works, or what failed
 - **Not checked:** other browsers, sizes, sign-in states, or anything skipped
-- **GIF:** the path that `export` returned, inside the browser's Downloads folder
+- **GIF:** the path that `export` returned
 
 Never write "verified" for something you did not see.
 

@@ -73,6 +73,8 @@ const FLOW_TARGET_WAIT_MS = 5_000;
 /** Replay screenshots are taken after these; changes get one before. */
 const SHOT_AFTER: ReadonlySet<ToolName> = new Set<ToolName>(['navigate', 'wait_for', 'read_page']);
 const MAX_LAST_READS = 30;
+const DOWNLOAD_POLL_MS = 200;
+const DOWNLOAD_LOOKS = 50;
 const HANDOFF_POLL_MS = 1_000;
 const CLICK_SETTLE_MS = 50;
 /** Give up after about a second, for example on an element that never stops moving. */
@@ -191,6 +193,7 @@ interface OffscreenApi {
 
 interface DownloadsApi {
   download?(options: { url: string; filename: string; saveAs?: boolean }): Promise<number>;
+  search?(query: { id: number }): Promise<{ state?: string; filename?: string; error?: string }[]>;
 }
 
 interface RuntimeLike {
@@ -2195,12 +2198,25 @@ export class ToolDispatcher {
       if (data !== undefined && downloads?.download !== undefined) {
         const filename = gifExportFilename(options.options.filename, this.#now());
         try {
-          await downloads.download({
+          const id = await downloads.download({
             url: `data:image/gif;base64,${data}`,
             filename,
             saveAs: false,
           });
+          // Resolves when the download starts, so wait until the file is there.
           result['path'] = filename;
+          for (let look = 0; look < DOWNLOAD_LOOKS && downloads.search !== undefined; look += 1) {
+            const [item] = await downloads.search({ id });
+            if (item?.state === 'complete') {
+              result['path'] = item.filename ?? filename;
+              break;
+            }
+            if (item?.state === 'interrupted' || look === DOWNLOAD_LOOKS - 1) {
+              delete result['path'];
+              throw new Error(item?.error ?? 'the file was not saved in time');
+            }
+            await this.#sleep(DOWNLOAD_POLL_MS);
+          }
         } catch (cause) {
           this.#logger(`gif download failed: ${messageOf(cause)}`);
         }

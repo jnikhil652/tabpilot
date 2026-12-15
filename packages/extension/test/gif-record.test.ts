@@ -11,6 +11,9 @@ import { ToolDispatcher } from '../src/background/tools';
 import { handleContentMessage, type ContentRequest } from '../src/content/index';
 import { RefRegistry } from '../src/content/refs';
 
+/** How often the export looked whether the file was finished. */
+let looks = 0;
+
 const SECRET = 'correct-horse-battery-staple';
 
 function createHarness() {
@@ -98,7 +101,12 @@ function createHarness() {
     downloads: {
       async download(options: { filename?: string }): Promise<number> {
         downloads.push(options);
+        looks = 0;
         return 1;
+      },
+      async search() {
+        looks += 1;
+        return [looks < 2 ? { state: 'in_progress' } : { state: 'complete', filename: '/dl/tabpilot/secret.gif' }];
       },
     },
   };
@@ -187,7 +195,7 @@ describe('gif_record action capture', () => {
       filename: '../secret.gif',
     });
     expect(exported.ok).toBe(true);
-    expect(exported.result).toMatchObject({ recording: false, path: 'tabpilot/secret.gif' });
+    expect(exported.result).toMatchObject({ recording: false, path: '/dl/tabpilot/secret.gif' });
 
     expect(JSON.stringify(harness.messages)).not.toContain(SECRET);
 
@@ -206,5 +214,6 @@ describe('gif_record action capture', () => {
       'click "Sign in"',
     ]);
     expect(harness.downloads[0]?.filename).toBe('tabpilot/secret.gif');
+    expect(looks).toBe(2);
   });
 });
