@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TabPilot",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Browser control for every coding agent: tabs, clicks, typing, screenshots, console and network, scoped to per-agent tab groups.",
   "minimum_chrome_version": "116",
   "icons": {
@@ -23,19 +23,14 @@
     "debugger",
     "tabs",
     "tabGroups",
-    "scripting",
-    "activeTab",
     "nativeMessaging",
     "sidePanel",
     "storage",
-    "unlimitedStorage",
     "offscreen",
     "downloads",
     "webNavigation",
     "alarms",
-    "notifications",
-    "declarativeNetRequestWithHostAccess",
-    "favicon"
+    "notifications"
   ],
   "host_permissions": ["<all_urls>"],
   "background": {

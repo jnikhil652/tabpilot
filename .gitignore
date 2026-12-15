@@ -6,3 +6,4 @@ dist/
 coverage/
 .vitest/
 *.log
+tabpilot-extension-*.zip

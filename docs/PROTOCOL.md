@@ -277,7 +277,7 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `tabs_create` | `{ url? }` | `{ tabId, url, title }` — created inside the session group |
 | `tabs_close` | `{ tabId }` | `{ closed: true }` |
 | `tabs_adopt` | exactly one of `{ tabId }`, `{ active: true }`, `{ url, title? }` | One match: `{ tabId, url, title }` after `adopt_tab` approval. Several matches: `{ adopted: false, message, candidates: [{ tabId, title, url }] }` with `_meta.untrusted: true`, and the tab is not moved |
-| `navigate` | `{ url? , direction?: "back"\|"forward"\|"reload", wait?: "load"\|"networkidle", timeoutMs? }` | `{ tabId, url, title }` — waits for `webNavigation.onCompleted`, then network idle when `wait` is `networkidle` |
+| `navigate` | `{ url? , direction?: "back"\|"forward"\|"reload", wait?: "load"\|"networkidle", timeoutMs?, expectedOrigin? }` | `{ tabId, url, title }` — waits for `webNavigation.onCompleted`, then network idle when `wait` is `networkidle`. A saved flow can guard the current origin before navigating. |
 | `screenshot` | `{ region?: { x, y, width, height } \| { ref } }` | `{ handle, mimeType: "image/jpeg", width, height, scale, byteLength }` — JPEG quality 70, width ≤ 1280. `scale` maps screenshot pixels back to CSS pixels |
 | `click` | `{ ref? , x? , y? , button?: "left"\|"right"\|"middle", clickCount? }` | `{ clicked: true }` — `ref` or `x`+`y` required. Scrolls the ref into view and uses its centre. CDP `Input.dispatchMouseEvent` |
 | `hover` | `{ ref? , x? , y? }` | `{ hovered: true }` |
@@ -289,10 +289,11 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `find` | `{ query, limit? }` | `{ matches: [{ ref, role, name, score }] }` — local fuzzy match, no model. A query may be a phrase: stopwords and colour words are dropped, role words (`button`, `field`) boost that role, synonyms score as weaker hits, ordinals (`first`, `#2`) pick among ties, and position words (`top`, `header`) add a soft boost |
 | `get_page_text` | `{ cursor? , maxChars? }` | `{ text, next? }` — main text plus a cursor |
 | `form_input` | `{ ref, value? , checked? , selected? }` | `{ set: true }` — fires `input` and `change` |
+| `flow_step` | `{ tabId, expectedOrigin, action: "click"\|"fill", role, name, text? }` | `{ performed: true, action }` — requires a single current role/name match and a matching HTTP(S) origin. `text` is required for fill, which replaces the form value. Uses the normal site and high-risk approvals. |
 | `eval_js` | `{ expression }` | `{ value }` — off by default on sensitive sites. Refused scripts that read `document.cookie` or password fields come back `INVALID_ARGS` (best effort) |
 | `console` | `{ pattern? , limit? }` | `{ messages: [{ level, text, ts, url? }] }` — ring buffer, `pattern` is a regex |
 | `network` | `{ pattern? , includeBody? , limit? }` | `{ requests: [{ url, method, status, type, timingMs }], handle? }` — bodies only when asked, size-capped |
-| `wait_for` | `{ text? , selector? , ref? , url? , networkIdle? , timeoutMs? }` | `{ matched: true, url }` — at least one condition |
+| `wait_for` | `{ text? , selector? , ref? , url? , networkIdle? , timeoutMs?, expectedOrigin? }` | `{ matched: true, url }` — at least one condition. With `expectedOrigin`, the wait is bound to that origin. |
 | `file_upload` | `{ ref? , selector? , paths: string[] }` (at least one of `ref` or `selector`) | `{ uploaded: true, via }` — `via` is `self`, `descendant`, `label`, `nearby`, `selector`, or `file-chooser`. Hidden and zero-size inputs count; a ref is resolved from the element itself, a descendant, its label, or a nearby input, and a native file chooser is accepted. The daemon rejects paths outside allowed dirs with `INVALID_ARGS` before the extension runs |
 | `upload_image` | `{ ref? , path? , handle? , mimeType? }` | `{ uploaded: true }` — paste or drop; one of `path` or `handle` |
 | `resize_window` | `{ width, height, windowId? }` | `{ width, height }` |

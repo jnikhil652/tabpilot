@@ -676,3 +676,33 @@ export function findElements(
   }
   return matches;
 }
+
+/** Return every exact accessible role/name match without fuzzy ranking or limits. */
+export function findExactElements(
+  root: Document,
+  role: string,
+  name: string,
+  registry: RefRegistry = refRegistry,
+): FindMatch[] {
+  const expectedRole = normalize(role);
+  const expectedName = normalize(name);
+  const matches: FindMatch[] = [];
+  for (const el of collectElements(root)) {
+    // Iframe nodes report coordinates in their own viewport. Until flow actions
+    // support frame-relative CDP sessions, keep targets in the top document.
+    if (el.ownerDocument !== root) continue;
+    if (normalize(getRole(el) ?? '') !== expectedRole || normalize(getAccessibleName(el)) !== expectedName) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    matches.push({
+      ref: registry.assign(el),
+      role: getRole(el) ?? '',
+      name: getAccessibleName(el),
+      text: truncate(normalize(el.textContent ?? ''), MAX_TEXT_CHARS),
+      score: 1,
+      rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+    });
+  }
+  return matches;
+}

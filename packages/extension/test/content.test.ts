@@ -2,6 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createBackgroundRuntime } from '../src/background/index';
 import { buildA11yTree } from '../src/content/a11y-tree';
 import { getRefTarget, setFormInput } from '../src/content/dom-actions';
 import { findElements } from '../src/content/find';
@@ -389,8 +390,9 @@ describe('AgentOverlay', () => {
     }
     stop.click();
     expect(send).toHaveBeenCalledWith({
-      type: 'kill_switch',
-      payload: { active: true, reason: 'panel' },
+      type: 'toggle_kill_switch',
+      active: true,
+      reason: 'panel',
     });
 
     overlay.moveCursor(120, 80);
@@ -406,6 +408,32 @@ describe('AgentOverlay', () => {
 
     overlay.destroy();
     expect(document.getElementById('tabpilot-overlay-root')).toBeNull();
+  });
+
+  it('activates the background kill switch when Stop is clicked', async () => {
+    const background = createBackgroundRuntime({ chromeApi: {} });
+    const send = vi.fn((message: unknown) => background.handlePanelMessage(message));
+    const overlay = new AgentOverlay({ document, sendRuntimeMessage: send });
+
+    try {
+      overlay.show('Codex · a3f', 'blue');
+      const stop = document
+        .getElementById('tabpilot-overlay-root')
+        ?.shadowRoot?.querySelector('button.tp-stop');
+      expect(stop).toBeInstanceOf(HTMLButtonElement);
+      (stop as HTMLButtonElement).click();
+      await expect(send.mock.results[0]?.value).resolves.toEqual({
+        ok: true,
+        killSwitchActive: true,
+      });
+      expect(background.tools.killSwitchActive).toBe(true);
+
+      (stop as HTMLButtonElement).click();
+      await expect(send.mock.results[1]?.value).resolves.toMatchObject({ killSwitchActive: true });
+    } finally {
+      overlay.destroy();
+      background.dispose();
+    }
   });
 });
 

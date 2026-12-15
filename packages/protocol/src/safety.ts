@@ -230,6 +230,12 @@ export function redactSensitiveArgs(
       }
       break;
     }
+    case 'flow_step': {
+      if (copy['text'] !== undefined) {
+        copy['text'] = REDACTED;
+      }
+      break;
+    }
     case 'form_input': {
       if (copy['value'] !== undefined) {
         copy['value'] = REDACTED;

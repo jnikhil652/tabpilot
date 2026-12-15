@@ -29,6 +29,7 @@ import {
   runUninstall,
 } from './installer.js';
 import { runMcpServer } from './mcp.js';
+import { flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
 
 export * from './paths.js';
@@ -55,6 +56,10 @@ Usage:
   tabpilot doctor [--restart]  check Skill + CLI, compare daemon version, ping the browser
   tabpilot uninstall [options]  remove the integration (keeps the binary)
   tabpilot fetch <handle>       fetch a large result stored by the daemon
+  tabpilot flow list            list installed saved flows
+  tabpilot flow save <file>     validate and install one flow JSON file
+  tabpilot flow run <name> --input <json> [--tab-id <id>]
+  tabpilot flow remove <name>   remove a flow and refresh the index
   tabpilot daemon               run the local broker in the foreground
   tabpilot host                 Chrome native-messaging relay (Chrome spawns this)
   tabpilot mcp                  optional stdio MCP server (install --mcp)
@@ -253,6 +258,77 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     case 'fetch': {
       return runToolCli('fetch_handle', rest);
+    }
+    case 'flow': {
+      const subcommand = rest[0];
+      const args = rest.slice(1);
+      if (subcommand === 'help' || subcommand === undefined || wantsHelp(args)) {
+        process.stdout.write(
+          'Usage: tabpilot flow list | save <file> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <browserId>] | remove <name>\n',
+        );
+        return 0;
+      }
+      try {
+        if (subcommand === 'list') {
+          if (args.length !== 0) throw new Error('flow list takes no arguments');
+          process.stdout.write(flowListOutput());
+          return 0;
+        }
+        if (subcommand === 'save') {
+          if (args.length !== 1) throw new Error('usage: tabpilot flow save <file>');
+          const flow = saveFlow(args[0]!);
+          process.stdout.write(
+            `${JSON.stringify({ ok: true, saved: flow.name, index: path.join(getFlowsDir(), 'INDEX.md') })}\n`,
+          );
+          return 0;
+        }
+        if (subcommand === 'remove') {
+          if (args.length !== 1) throw new Error('usage: tabpilot flow remove <name>');
+          removeFlow(args[0]!);
+          process.stdout.write(`${JSON.stringify({ ok: true, removed: args[0] })}\n`);
+          return 0;
+        }
+        if (subcommand === 'run') {
+          const name = args[0];
+          if (name === undefined) throw new Error('usage: tabpilot flow run <name> --input <json>');
+          let input: string | undefined;
+          let session: string | undefined;
+          let agent: string | undefined;
+          let browser: string | undefined;
+          let tabId: number | undefined;
+          for (let i = 1; i < args.length; i += 1) {
+            const flag = args[i];
+            const value = args[i + 1];
+            if (!flag?.startsWith('--') || value === undefined) {
+              throw new Error(`invalid flow run option ${flag ?? ''}`);
+            }
+            i += 1;
+            if (flag === '--input') input = value;
+            else if (flag === '--session') session = value;
+            else if (flag === '--agent') agent = value;
+            else if (flag === '--browser') browser = value;
+            else if (flag === '--tab-id') {
+              tabId = Number(value);
+              if (!Number.isSafeInteger(tabId) || tabId < 0) {
+                throw new Error('--tab-id must be a non-negative integer');
+              }
+            } else throw new Error(`unknown flow run option ${flag}`);
+          }
+          if (input === undefined) throw new Error('flow run requires --input <json>');
+          return runFlow(name, input, {
+            ...(session ? { session } : {}),
+            ...(agent ? { agent } : {}),
+            ...(browser ? { browser } : {}),
+            ...(tabId === undefined ? {} : { tabId }),
+          });
+        }
+        throw new Error(`unknown flow command "${subcommand}"`);
+      } catch (cause) {
+        process.stderr.write(
+          `${JSON.stringify({ ok: false, error: cause instanceof Error ? cause.message : String(cause) })}\n`,
+        );
+        return 1;
+      }
     }
     default:
       break;

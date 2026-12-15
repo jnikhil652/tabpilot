@@ -73,6 +73,13 @@ export interface ToolContext {
   agentName: string;
 }
 
+interface FlowPointerGuard {
+  expectedOrigin: string;
+  role: string;
+  name: string;
+  originAlreadyApproved: boolean;
+}
+
 export interface ToolDispatcherOptions {
   cdp: CdpManager;
   tabGroups: TabGroupManager;
@@ -118,6 +125,20 @@ interface WebNavigationDetails {
   frameId?: number;
   url?: string;
   error?: string;
+}
+
+/** A newly opened tab's default page can abort after a flow starts navigating. */
+export function isSupersededNewTabEvent(
+  details: { tabId: number; frameId?: number; url?: string },
+  tabId: number,
+  ignoreNewTabEvents: boolean,
+): boolean {
+  return (
+    ignoreNewTabEvents &&
+    details.tabId === tabId &&
+    (details.frameId ?? 0) === 0 &&
+    /^chrome:\/\/(?:newtab|new-tab-page)(?:\/|$)/.test(details.url ?? '')
+  );
 }
 
 interface WebNavigationApi {
@@ -693,6 +714,9 @@ export class ToolDispatcher {
       case 'dialog':
         return this.#dialog(args, context);
 
+      case 'flow_step':
+        return this.#flowStep(args, context);
+
       case 'batch':
         return this.#batch(args, context);
 
@@ -717,6 +741,7 @@ export class ToolDispatcher {
     const url = asString(args['url']);
     const direction = asString(args['direction']);
     const wait = asString(args['wait']);
+    const expectedOrigin = asString(args['expectedOrigin']);
     const timeoutMs = asNumber(args['timeoutMs']) ?? DEFAULT_NAVIGATION_TIMEOUT_MS;
 
     if (url === undefined && direction === undefined) {
@@ -724,9 +749,16 @@ export class ToolDispatcher {
     }
 
     if (url !== undefined) {
+      if (expectedOrigin !== undefined) {
+        if (originOf(url) !== expectedOrigin) {
+          throw invalidArgs('flow navigation must stay on the expected origin');
+        }
+        await this.#assertTabOrigin(tabId, expectedOrigin);
+      }
       await this.#approvals.checkOriginAccess(context.sessionId, context.agentName, url, 'navigate');
+      if (expectedOrigin !== undefined) await this.#assertTabOrigin(tabId, expectedOrigin);
     } else {
-      await this.#gateOrigin(context, tabId, 'navigate');
+      await this.#gateOrigin(context, tabId, 'navigate', expectedOrigin);
     }
 
     await this.#waitForNavigation(
@@ -751,6 +783,9 @@ export class ToolDispatcher {
         }
       },
       timeoutMs,
+      url !== undefined &&
+        (expectedOrigin !== undefined ||
+          (args['ignoreInitialNewTabAbort'] === true && /^https?:\/\//i.test(url))),
     );
 
     if (wait === 'networkidle') {
@@ -769,6 +804,7 @@ export class ToolDispatcher {
     tabId: number,
     action: () => Promise<void>,
     timeoutMs: number,
+    ignoreNewTabEvents = false,
   ): Promise<void> {
     const webNavigation = this.#chrome.webNavigation;
     const onCompleted = webNavigation?.onCompleted;
@@ -798,11 +834,13 @@ export class ToolDispatcher {
 
       const listener = (details: WebNavigationDetails): void => {
         if (details.tabId === tabId && (details.frameId ?? 0) === 0) {
+          if (isSupersededNewTabEvent(details, tabId, ignoreNewTabEvents)) return;
           complete();
         }
       };
       const errorListener = (details: WebNavigationDetails): void => {
         if (details.tabId === tabId && (details.frameId ?? 0) === 0) {
+          if (isSupersededNewTabEvent(details, tabId, ignoreNewTabEvents)) return;
           complete(cdpError(`navigation failed — ${details.error ?? 'unknown network error'}`));
         }
       };
@@ -972,9 +1010,16 @@ export class ToolDispatcher {
     tool: 'click' | 'hover' | 'drag',
     args: Record<string, unknown>,
     context: ToolContext,
+    flowGuard?: FlowPointerGuard,
   ): Promise<ToolOutcome> {
     const tabId = await this.#openTab(args, context);
-    const url = await this.#gateOrigin(context, tabId, tool);
+    let url: string;
+    if (flowGuard?.originAlreadyApproved === true) {
+      await this.#assertTabOrigin(tabId, flowGuard.expectedOrigin);
+      url = (await this.#tab(tabId)).url ?? '';
+    } else {
+      url = await this.#gateOrigin(context, tabId, tool, flowGuard?.expectedOrigin);
+    }
 
     if (tool === 'drag') {
       const from = await this.#targetFrom(tabId, {
@@ -997,10 +1042,12 @@ export class ToolDispatcher {
       return { result: { dragged: true }, untrusted: false };
     }
 
-    const target = await this.#targetFrom(tabId, {
+    let target = await this.#targetFrom(tabId, {
       ref: asString(args['ref']),
       point: { x: args['x'], y: args['y'] },
     });
+
+    if (flowGuard !== undefined) await this.#assertTabOrigin(tabId, flowGuard.expectedOrigin);
 
     if (tool === 'click' && target.isHighRisk) {
       await this.#approvals.requestHighRiskConfirmation({
@@ -1012,6 +1059,20 @@ export class ToolDispatcher {
         actionText: target.accessibleName ?? '',
         tabId,
       });
+      if (flowGuard !== undefined) {
+        await this.#assertTabOrigin(tabId, flowGuard.expectedOrigin);
+        const fresh = await this.#content(tabId, 'find_exact', {
+          role: flowGuard.role,
+          name: flowGuard.name,
+        });
+        if (fresh['count'] !== 1 || !Array.isArray(fresh['matches'])) {
+          throw invalidArgs('flow target changed during high-risk approval');
+        }
+        const match = asRecord(fresh['matches'][0]);
+        const ref = asString(match?.['ref']);
+        if (ref === undefined) throw invalidArgs('flow target changed during high-risk approval');
+        target = await this.#targetFrom(tabId, { ref });
+      }
     }
 
     await this.#moveOverlay(tabId, context.agentName, target);
@@ -1029,6 +1090,7 @@ export class ToolDispatcher {
 
     const button = (asString(args['button']) ?? 'left') as 'left' | 'right' | 'middle';
     const clickCount = asNumber(args['clickCount']) ?? 1;
+    if (flowGuard !== undefined) await this.#assertTabOrigin(tabId, flowGuard.expectedOrigin);
     await this.#mouse(tabId, 'mouseMoved', target);
     await this.#mouse(tabId, 'mousePressed', target, { button, clickCount });
     await this.#mouse(tabId, 'mouseReleased', target, { button, clickCount });
@@ -1407,7 +1469,8 @@ export class ToolDispatcher {
 
   async #waitFor(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
     const tabId = await this.#openTab(args, context);
-    await this.#gateOrigin(context, tabId, 'wait_for');
+    const expectedOrigin = asString(args['expectedOrigin']);
+    await this.#gateOrigin(context, tabId, 'wait_for', expectedOrigin);
 
     const timeoutMs = asNumber(args['timeoutMs']) ?? DEFAULT_WAIT_TIMEOUT_MS;
     const deadline = this.#now() + timeoutMs;
@@ -1428,6 +1491,12 @@ export class ToolDispatcher {
     }
 
     for (;;) {
+      if (expectedOrigin !== undefined) {
+        // Fail closed if a redirect happens during the wait; do not keep reading
+        // a page from an origin that was never approved for this flow step.
+        // oxlint-disable-next-line no-await-in-loop
+        await this.#assertTabOrigin(tabId, expectedOrigin);
+      }
       // oxlint-disable-next-line no-await-in-loop -- poll until the condition matches
       const matched = await this.#waitCondition(tabId, {
         text,
@@ -1439,6 +1508,9 @@ export class ToolDispatcher {
       if (matched) {
         // oxlint-disable-next-line no-await-in-loop
         const tab = await this.#tab(tabId);
+        if (expectedOrigin !== undefined && originOf(tab.url ?? '') !== expectedOrigin) {
+          throw invalidArgs('tab is no longer at the expected flow origin');
+        }
         return {
           result: { matched: true, url: tab.url ?? '' },
           untrusted: false,
@@ -1909,6 +1981,64 @@ export class ToolDispatcher {
     }
   }
 
+  async #flowStep(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
+    const tabId = await this.#openTab(args, context);
+    const expectedOrigin = asString(args['expectedOrigin']);
+    const action = asString(args['action']);
+    const role = asString(args['role']);
+    const name = asString(args['name']);
+    if (
+      expectedOrigin === undefined ||
+      role === undefined ||
+      name === undefined ||
+      (action !== 'click' && action !== 'fill')
+    ) {
+      throw invalidArgs('flow_step requires action, expectedOrigin, role, and name');
+    }
+    let canonicalOrigin: string;
+    try {
+      const originUrl = new URL(expectedOrigin);
+      canonicalOrigin = originUrl.origin;
+      if (
+        (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') ||
+        originUrl.href !== `${canonicalOrigin}/`
+      ) {
+        throw new Error('not an origin');
+      }
+    } catch {
+      throw invalidArgs('flow_step expectedOrigin must be a bare HTTP(S) origin');
+    }
+
+    await this.#gateOrigin(
+      context,
+      tabId,
+      action === 'click' ? 'click' : 'form_input',
+      canonicalOrigin,
+    );
+    const exact = await this.#content(tabId, 'find_exact', { role, name });
+    if (exact['count'] !== 1 || !Array.isArray(exact['matches'])) {
+      const count = typeof exact['count'] === 'number' ? exact['count'] : 0;
+      throw invalidArgs(`flow target must match exactly once; found ${count}`);
+    }
+    const match = asRecord(exact['matches'][0]);
+    const ref = asString(match?.['ref']);
+    if (ref === undefined) throw invalidArgs('flow target did not resolve to a fresh page reference');
+    await this.#assertTabOrigin(tabId, canonicalOrigin);
+
+    if (action === 'click') {
+      await this.#pointer('click', { tabId, ref }, context, {
+        expectedOrigin: canonicalOrigin,
+        role,
+        name,
+        originAlreadyApproved: true,
+      });
+    } else {
+      await this.#assertTabOrigin(tabId, canonicalOrigin);
+      await this.#content(tabId, 'form_input', { ref, value: args['text'] });
+    }
+    return { result: { performed: true, action }, untrusted: false };
+  }
+
   async #dialog(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
     const tabId = await this.#openTab(args, context);
     await this.#gateOrigin(context, tabId, 'dialog');
@@ -2110,11 +2240,35 @@ export class ToolDispatcher {
     return active.tabId;
   }
 
-  async #gateOrigin(context: ToolContext, tabId: number, tool: ToolName): Promise<string> {
+  async #gateOrigin(
+    context: ToolContext,
+    tabId: number,
+    tool: ToolName,
+    expectedOrigin?: string,
+  ): Promise<string> {
     const tab = await this.#tab(tabId);
     const url = tab.url ?? '';
+    const initialOrigin = originOf(url);
+    if (expectedOrigin !== undefined && initialOrigin !== expectedOrigin) {
+      throw invalidArgs('tab is not at the expected flow origin');
+    }
     await this.#approvals.checkOriginAccess(context.sessionId, context.agentName, url, tool);
-    return url;
+    const currentTab = await this.#tab(tabId);
+    const currentUrl = currentTab.url ?? '';
+    if (originOf(currentUrl) !== initialOrigin) {
+      throw invalidArgs('tab origin changed while waiting for site approval');
+    }
+    if (expectedOrigin !== undefined && originOf(currentUrl) !== expectedOrigin) {
+      throw invalidArgs('tab is no longer at the expected flow origin');
+    }
+    return currentUrl;
+  }
+
+  async #assertTabOrigin(tabId: number, expectedOrigin: string): Promise<void> {
+    const tab = await this.#tab(tabId);
+    if (originOf(tab.url ?? '') !== expectedOrigin) {
+      throw invalidArgs('tab is no longer at the expected flow origin');
+    }
   }
 
   async #content(

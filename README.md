@@ -116,6 +116,16 @@ That example is the shape for “Use `jnikhil652` to test the CurMed admin”. O
 
 `switch_browser` pins the same way, and waits when the profile is not connected yet (default 60 seconds, max 300). With no id or alias it waits for a profile that was not connected when the call started. A timeout is `NO_BROWSER_CONNECTED` and lists the profiles connected at that moment.
 
+## Saved flows
+
+Save a recurring browser task as a JSON flow and run it by name. TabPilot loads
+the definition locally, resolves targets as it goes, and reports a verified
+outcome or the step that stopped the run. The agent only needs to read the
+flow's name, inputs, and description.
+
+See the [saved-flow guide](docs/phases/phase-5-saved-flows.md) for the CLI and JSON
+definition format.
+
 ## Tools
 
 CLI subcommands are the primary tool names. MCP uses the same names when it is enabled. Call `tabs_context` first. Page-authored text comes back inside `<untrusted-page-content>` with `_meta.untrusted: true`. Screenshots and other bulky results return a handle; `fetch_handle` (or `tabpilot fetch <handle>`) reads the bytes from the daemon. Handles are session-scoped and expire after 10 minutes.

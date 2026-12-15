@@ -348,6 +348,17 @@ describe('tool schemas', () => {
     expect(TOOL_NAMES).toContain('batch');
     expect(TOOL_NAMES).toContain('dialog');
     expect(TOOL_NAMES).toContain('fetch_handle');
+    expect(TOOL_NAMES).toContain('flow_step');
+    expect(
+      TOOL_INPUT_SCHEMAS['flow_step'].safeParse({
+        tabId: 1,
+        expectedOrigin: 'https://example.com',
+        action: 'fill',
+        role: 'textbox',
+        name: 'Title',
+        text: 'private value',
+      }).success,
+    ).toBe(true);
   });
 
   it('marks page-content tools as untrusted and leaves others out', () => {
@@ -804,6 +815,10 @@ describe('safety', () => {
     expect(redactedType).toEqual({ text: '[redacted]', ref: 'ref_1', submit: true });
     expect(typeArgs.text).toBe('hunter2');
     expect(redactedType).not.toBe(typeArgs);
+    expect(redactSensitiveArgs('flow_step', { action: 'fill', text: 'private value' })).toEqual({
+      action: 'fill',
+      text: '[redacted]',
+    });
 
     expect(redactSensitiveArgs('form_input', { ref: 'ref_1', value: 'secret' })).toEqual({
       ref: 'ref_1',

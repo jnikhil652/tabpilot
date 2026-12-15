@@ -18,7 +18,7 @@ docs/PROTOCOL.md       wire protocol
 
 `@tabpilot/protocol` is the schema package. If a message or tool shape changes, change the schema and `docs/PROTOCOL.md` together.
 
-Do not put "Claude" or "Chrome" in the product name, icon, or extension listing title. Those names are fine when you mean the supported clients (Claude Code, Codex, Cursor, OpenCode, Antigravity, Gemini CLI) or the browser the user already runs.
+Do not put "Claude" or "Chrome" in the product name, icon, or extension listing title. The Chrome Web Store description must not name supported clients. A comma-separated list of those products was rejected on 2026-12-10 as keyword spam (Yellow Argon). In the store listing, say "a coding agent on your computer". Product names are fine in the README, the skill, and GitHub issues.
 
 ## Dev setup
 

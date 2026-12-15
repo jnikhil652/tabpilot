@@ -31,6 +31,7 @@ export const TOOL_NAMES = [
   'switch_browser',
   'dialog',
   'fetch_handle',
+  'flow_step',
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -181,6 +182,9 @@ export const TabsAdoptOutputSchema = z.union([
 export const NavigateInputSchema = z.object({
   ...tabIdField,
   url: z.string().optional(),
+  expectedOrigin: z.string().url().optional(),
+  /** Ignore only late chrome://newtab events from a tab's superseded startup page. */
+  ignoreInitialNewTabAbort: z.boolean().optional(),
   direction: z.enum(['back', 'forward', 'reload']).optional(),
   wait: z.enum(['load', 'networkidle']).optional(),
   timeoutMs: z.number().int().positive().optional(),
@@ -390,6 +394,7 @@ export const NetworkOutputSchema = z.object({
 export const WaitForInputSchema = z
   .object({
     ...tabIdField,
+    expectedOrigin: z.string().url().optional(),
     text: z.string().min(1).optional(),
     selector: z.string().min(1).optional(),
     ref: RefSchema.optional(),
@@ -598,6 +603,29 @@ export const FetchHandleInputSchema = z.object({
 });
 export const FetchHandleOutputSchema = z.record(z.string(), z.unknown());
 
+/** One guarded saved-flow click or fill, resolved against a fresh DOM snapshot. */
+export const FlowStepInputSchema = z.discriminatedUnion('action', [
+  z.object({
+    tabId: z.number().int().nonnegative(),
+    expectedOrigin: z.string().url(),
+    action: z.literal('click'),
+    role: z.string().min(1),
+    name: z.string().min(1),
+  }).strict(),
+  z.object({
+    tabId: z.number().int().nonnegative(),
+    expectedOrigin: z.string().url(),
+    action: z.literal('fill'),
+    role: z.string().min(1),
+    name: z.string().min(1),
+    text: z.string(),
+  }).strict(),
+]);
+export const FlowStepOutputSchema = z.object({
+  performed: z.literal(true),
+  action: z.enum(['click', 'fill']),
+});
+
 export const TOOL_INPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   tabs_context: TabsContextInputSchema,
   tabs_create: TabsCreateInputSchema,
@@ -629,6 +657,7 @@ export const TOOL_INPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   switch_browser: SwitchBrowserInputSchema,
   dialog: DialogInputSchema,
   fetch_handle: FetchHandleInputSchema,
+  flow_step: FlowStepInputSchema,
 };
 
 export const TOOL_OUTPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
@@ -662,6 +691,7 @@ export const TOOL_OUTPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   switch_browser: SwitchBrowserOutputSchema,
   dialog: DialogOutputSchema,
   fetch_handle: FetchHandleOutputSchema,
+  flow_step: FlowStepOutputSchema,
 };
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
@@ -700,6 +730,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
     'Pin the session to a browser profile, waiting for that profile to connect if needed. With no id or alias, wait for a new profile.',
   dialog: 'Read, accept, or dismiss a JavaScript dialog.',
   fetch_handle: 'Fetch a large result previously stored by the daemon.',
+  flow_step: 'Run a saved-flow click or fill with exact targeting and an expected-origin guard.',
 };
 
 /**

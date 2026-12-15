@@ -15,7 +15,7 @@ import {
   markFileInput,
   resolveFileInput,
 } from './file-input';
-import { findElements } from './find';
+import { findElements, findExactElements } from './find';
 import { AgentOverlay } from './overlay';
 import { extractPageText } from './page-text';
 import { refRegistry, type RefRegistry } from './refs';
@@ -123,6 +123,16 @@ export function handleContentMessage(
           registry,
         });
         return { ok: true, matches };
+      }
+
+      case 'find_exact': {
+        const role = asString(args['role']);
+        const name = asString(args['name']);
+        if (role === undefined || name === undefined) {
+          return { ok: false, error: 'role and name are required' };
+        }
+        const matches = findExactElements(doc, role, name, registry);
+        return { ok: true, count: matches.length, matches: matches.slice(0, 2) };
       }
 
       case 'get_page_text': {

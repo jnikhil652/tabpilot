@@ -44,7 +44,7 @@ Claude gets it today.
 | Piece | What it does | What we copy |
 |---|---|---|
 | MV3 extension, id `fcoeoabg…` | service worker, side panel, options, offscreen doc | same shape |
-| Permissions | `debugger, tabs, tabGroups, scripting, activeTab, nativeMessaging, sidePanel, storage, unlimitedStorage, offscreen, downloads, webNavigation, alarms, notifications, declarativeNetRequestWithHostAccess, favicon` + `<all_urls>` | same, minus `identity` |
+| Permissions | `debugger, tabs, tabGroups, scripting, activeTab, nativeMessaging, sidePanel, storage, unlimitedStorage, offscreen, downloads, webNavigation, alarms, notifications, declarativeNetRequestWithHostAccess, favicon` + `<all_urls>` | only actively used ones (`debugger, tabs, tabGroups, nativeMessaging, sidePanel, storage, offscreen, downloads, webNavigation, alarms, notifications` + `<all_urls>`) |
 | Native messaging host | `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.anthropic.claude_code_browser_extension.json` points to `~/.claude/chrome/chrome-native-host`, which runs `claude --chrome-native-host` | our own host `com.tabpilot.host` → `tabpilot host` |
 | Content script on `<all_urls>`, all frames, `document_start` | `accessibility-tree.js`: builds a compact a11y tree, gives elements `ref_N` ids (`__claudeRefCounter`) | same idea: a `WeakRef` map from ref to element |
 | Content script `agent-visual-indicator` + `cursor-motion` | glowing border and animated cursor while the agent acts | same, with the agent's name and colour |
@@ -256,8 +256,40 @@ binaries (reuse the DScribe/PadKey self-signed-cert pattern for macOS), Chrome W
 release: MIT `LICENSE`, README with demo GIF, CONTRIBUTING, SECURITY.md (how to report issues, given the
 `debugger` permission), issue templates, and a buildverse.fun video/reel for the launch.
 
-### Phase 5 — Optional extras (after launch, only if wanted)
-Recorded macros ("replay this GIF's steps"), a per-site "skills" memory, and an Edge add-ons listing.
+### Phase 5 — Saved flows
+
+- **Storage and discovery.** Store one JSON file per flow in the `flows` directory
+  under the TabPilot home (`~/.tabpilot` by default, configurable with
+  `TABPILOT_HOME`). Track the schema version, flow revision, and minimum TabPilot
+  version. Have `tabpilot flow list` and the shared `flows/INDEX.md` draw from the
+  same validated metadata. Generate the Markdown index from installed flows so
+  that adding, renaming, or removing a flow updates discovery. Each entry shows
+  the runnable name, required inputs and types, target origin, and a one-line
+  description. Treat descriptions as data when rendering or reading the index.
+- **Agent instructions.** Add a link using the configured TabPilot home once the
+  runner and at least one usable flow ship. Before a multi-step browser task,
+  check the index for a matching flow and call `tabpilot flow run <name>` using
+  its listed inputs. Continue with normal browser tools if no entry matches.
+  TabPilot reads the selected JSON locally. Verify index access and command
+  execution through each supported agent before enabling the shared instruction.
+- **Replay.** Validate inputs before any browser action and pin the browser
+  profile and tab. Check the expected origin before each step and resolve targets
+  against the current page, using the role and accessible name declared in the
+  flow. V1 targets the top document, including open shadow roots. Stop on zero
+  matches, ambiguity, or an unexpected origin. Use condition-based waits with
+  timeouts. Reuse TabPilot's existing site approvals, high-risk confirmations,
+  and kill switch.
+- **Composition.** A `run` step calls another saved flow in the same tab, origin, and
+  browser profile. A flow-level `skipIf` condition skips the steps when the result
+  already holds, such as an active login. The final condition is still verified.
+- **Results and recovery.** Verify an explicit final condition before reporting
+  success. On failure, report the failed step, completed actions, and whether a
+  step that writes data ran or may have run. Avoid automatic retries after an
+  uncertain write. Keep receipts compact and omit sensitive input values from
+  diagnostics and logs.
+
+Recording flows from browser actions, per-site skills memory, and an Edge add-ons
+listing remain optional follow-ups.
 
 ---
 
@@ -271,6 +303,10 @@ Recorded macros ("replay this GIF's steps"), a per-site "skills" memory, and an 
 - **Agent matrix smoke test**: the same 5-step task ("open fixture, fill form, upload file, read console error,
   screenshot") from Claude Code, Codex, Cursor, OpenCode and agy in turn, then two agents at once to check group
   isolation and locks.
+- **Saved flows**: verify discovery after adding or removing a flow, replay across
+  navigation, and safe stops on an unexpected origin, changed target, or uncertain
+  write. Compare model tokens, tool calls, and verified completion for the same
+  task with and without replay. Measure the one-time cost of saving the flow separately.
 - **Claude in Chrome side by side**: run the same tasks with Claude in Chrome and compare turns, context size and
   success rate. This is the benchmark to beat.
 - **Runs on the Mac** (owner approved 2026-12-07): `pnpm build` + `bun build --compile` locally, load the unpacked

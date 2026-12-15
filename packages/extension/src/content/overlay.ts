@@ -4,7 +4,7 @@
  * Everything lives inside a shadow root on `#tabpilot-overlay-root`, so hostile
  * or merely careless page CSS cannot restyle it. The border and cursor are
  * `pointer-events: none`; only the Stop button is clickable, and it fires the
- * `kill_switch` runtime message that pauses every session.
+ * `toggle_kill_switch` runtime message with an explicit stop state.
  */
 
 /** Host id — also skipped by the a11y tree / page-text walkers. */
@@ -213,7 +213,7 @@ export class AgentOverlay {
     stop.type = 'button';
     stop.textContent = 'Stop';
     stop.addEventListener('click', () => {
-      this.#send({ type: 'kill_switch', payload: { active: true, reason: 'panel' } });
+      this.#send({ type: 'toggle_kill_switch', active: true, reason: 'panel' });
     });
 
     badge.append(dot, label, stop);

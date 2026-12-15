@@ -285,6 +285,17 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
     positionals: ['handle'],
     flags: { handle: flag('handle', 'string') },
   },
+  flow_step: {
+    positionals: [],
+    flags: {
+      ...tabId,
+      'expected-origin': flag('expectedOrigin', 'string'),
+      action: flag('action', 'string'),
+      role: flag('role', 'string'),
+      name: flag('name', 'string'),
+      text: flag('text', 'string'),
+    },
+  },
 };
 
 /** Map a CLI name (`fetch`) or tool name to a protocol tool name. */
