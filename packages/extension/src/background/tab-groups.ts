@@ -423,16 +423,7 @@ export class TabGroupManager {
     const tab = await tabsApi.create(props);
     const tabId = tabIdOf(tab, 'tabs_create');
 
-    if (session.groupId === undefined) {
-      session.groupId = await this.#groupTabs([tabId], undefined);
-      await this.#updateGroup(session.groupId, {
-        title: session.label,
-        color: session.color,
-        collapsed: false,
-      });
-    } else {
-      await this.#groupTabs([tabId], session.groupId);
-    }
+    await this.#placeInGroup(session, tabId);
 
     session.tabs.add(tabId);
     session.collapsed = false;
@@ -494,16 +485,7 @@ export class TabGroupManager {
     const session = this.#session(sessionId, meta);
     const tab = await this.#requireTab(tabId, 'tabs_adopt');
 
-    if (session.groupId === undefined) {
-      session.groupId = await this.#groupTabs([tabId], undefined);
-      await this.#updateGroup(session.groupId, {
-        title: session.label,
-        color: session.color,
-        collapsed: false,
-      });
-    } else {
-      await this.#groupTabs([tabId], session.groupId);
-    }
+    await this.#placeInGroup(session, tabId);
 
     session.tabs.add(tabId);
     session.collapsed = false;
@@ -875,6 +857,28 @@ export class TabGroupManager {
       );
     }
     return tab;
+  }
+
+  /**
+   * Put a tab in the session's group. Chrome deletes a group with its last tab,
+   * so a remembered group id can be gone; start a new group in that case.
+   */
+  async #placeInGroup(session: SessionState, tabId: number): Promise<void> {
+    if (session.groupId !== undefined) {
+      try {
+        await this.#groupTabs([tabId], session.groupId);
+        return;
+      } catch (cause) {
+        if (!/no group with id/i.test(messageOf(cause))) throw cause;
+        session.groupId = undefined;
+      }
+    }
+    session.groupId = await this.#groupTabs([tabId], undefined);
+    await this.#updateGroup(session.groupId, {
+      title: session.label,
+      color: session.color,
+      collapsed: false,
+    });
   }
 
   async #groupTabs(tabIds: number[], groupId: number | undefined): Promise<number> {

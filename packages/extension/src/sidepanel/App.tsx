@@ -22,6 +22,7 @@ interface NativeStatus {
   reconnectAttempt: number;
   queued: number;
   lastError?: string;
+  versionWarning?: string;
 }
 
 interface SessionSummary {
@@ -285,6 +286,7 @@ function parseState(value: unknown): PanelState {
       })
     : [];
   const lastError = asString(native['lastError']);
+  const versionWarning = asString(native['versionWarning']);
   return {
     killSwitchActive: asBoolean(value['killSwitchActive']) ?? false,
     yoloMode: asBoolean(value['yoloMode']) ?? false,
@@ -293,6 +295,7 @@ function parseState(value: unknown): PanelState {
       reconnectAttempt: asNumber(native['reconnectAttempt']) ?? 0,
       queued: asNumber(native['queued']) ?? 0,
       ...(lastError === undefined ? {} : { lastError }),
+      ...(versionWarning === undefined ? {} : { versionWarning }),
     },
     identity: {
       loaded: asBoolean(identityRaw['loaded']) ?? false,
@@ -845,6 +848,7 @@ export function App() {
       </header>
 
       {error !== '' ? <p class="error-line" role="alert">{error}</p> : null}
+      {state.native.versionWarning ? <section class="banner" role="status"><h2><span class="status-dot pending" /> Update needed</h2><p class="meta">{state.native.versionWarning}</p></section> : null}
       {state.pendingApprovals.length > 0 ? (
         <section class="banner" aria-live="assertive">
           <h2><span class="status-dot pending" /> Pending approvals <span class="count">{state.pendingApprovals.length}</span></h2>

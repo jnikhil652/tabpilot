@@ -19,25 +19,35 @@ tabpilot flow run invoice-search --input '{"invoice":"INV-42"}' --session billin
 
 The run receipt records whether the final condition was verified. If replay
 stops after an interaction, inspect the receipt before rerunning the flow.
-The saved browser ID pins the profile. Within that session, TabPilot reuses a
+
+TabPilot picks the browser profile in this order: `--browser`, the profile bound
+on this machine, the `browserId` in the flow, then the only connected profile.
+It stops and lists the profiles if none of these settles it. Bind a flow once
+with an alias or ID, or undo it with `--clear`:
+
+```sh
+tabpilot flow bind invoice-search --browser work
+```
+
+Within that session, TabPilot reuses a
 single tab at `startUrl` or opens a new one if there is no match. If multiple
 tabs match, pass `--tab-id` to select one of them. Use `tabpilot flow remove
 <name>` to delete a definition and refresh the index.
 
 ## Definition
 
-Use a browser ID from `tabpilot list_browsers` and the exact role and accessible
-name you observed on the site. This example uses a fictitious billing site.
+Use the exact role and accessible name you observed on the site. Leave out
+`browserId` so other people can use the flow; older flows with `schemaVersion` 1
+and a `browserId` still work. This example uses a fictitious billing site.
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "revision": 1,
   "minTabPilotVersion": "0.3.0",
   "name": "invoice-search",
   "description": "Find an invoice in the billing dashboard.",
   "origin": "https://billing.example.com",
-  "browserId": "br_profile_00000000-0000-4000-8000-000000000000",
   "startUrl": "https://billing.example.com/invoices",
   "inputs": {
     "invoice": { "type": "string" }
@@ -77,7 +87,7 @@ called flow's `startUrl`, runs its steps, and checks its final condition before
 it continues. The tab then stays where the called flow ended, so add a `navigate`
 step if the next step needs a different page.
 
-Both flows must use the same origin and browser ID. Save the called flow first.
+Both flows must use the same origin and run in the same browser profile. Save the called flow first.
 Missing flows, input mismatches, loops, and calls nested more than five flows
 deep (counting the first flow) are rejected on save, and checked again on each
 run before any browser action. A flow cannot be removed while another calls it.

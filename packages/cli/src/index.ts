@@ -29,7 +29,7 @@ import {
   runUninstall,
 } from './installer.js';
 import { runMcpServer } from './mcp.js';
-import { flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
+import { bindFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
 
 export * from './paths.js';
@@ -59,6 +59,7 @@ Usage:
   tabpilot flow list            list installed saved flows
   tabpilot flow save <file>     validate and install one flow JSON file
   tabpilot flow run <name> --input <json> [--tab-id <id>]
+  tabpilot flow bind <name> --browser <alias|id> | --clear
   tabpilot flow remove <name>   remove a flow and refresh the index
   tabpilot daemon               run the local broker in the foreground
   tabpilot host                 Chrome native-messaging relay (Chrome spawns this)
@@ -264,7 +265,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const args = rest.slice(1);
       if (subcommand === 'help' || subcommand === undefined || wantsHelp(args)) {
         process.stdout.write(
-          'Usage: tabpilot flow list | save <file> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <browserId>] | remove <name>\n',
+          'Usage: tabpilot flow list | save <file> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
         );
         return 0;
       }
@@ -286,6 +287,17 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           if (args.length !== 1) throw new Error('usage: tabpilot flow remove <name>');
           removeFlow(args[0]!);
           process.stdout.write(`${JSON.stringify({ ok: true, removed: args[0] })}\n`);
+          return 0;
+        }
+        if (subcommand === 'bind') {
+          const [name, flag, browser] = args;
+          const clear = flag === '--clear' && args.length === 2;
+          if (name === undefined || (!clear && (flag !== '--browser' || browser === undefined || args.length !== 3)))
+            throw new Error('usage: tabpilot flow bind <name> --browser <alias|browserId> | --clear');
+          const browserId = await bindFlow(name, clear ? undefined : browser);
+          process.stdout.write(
+            `${JSON.stringify({ ok: true, flow: name, ...(browserId === undefined ? { cleared: true } : { browserId }) })}\n`,
+          );
           return 0;
         }
         if (subcommand === 'run') {

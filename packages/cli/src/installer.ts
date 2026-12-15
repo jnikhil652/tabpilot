@@ -131,7 +131,8 @@ export interface ResolvedInstallerOptions {
   platform: string;
   dryRun: boolean;
   yes: boolean;
-  extensionId: string;
+  /** Ids given for this run. Empty means keep the ids already installed. */
+  extensionIds: string[];
   binPath: string;
   cliEntry: string;
   nodePath: string;
@@ -360,11 +361,14 @@ export function resolveInstallerOptions(options: InstallerOptions = {}): Resolve
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const tabpilotDir = path.join(homeDir, '.tabpilot');
-  const extensionId =
-    options.extensionId ??
-    (typeof env['TABPILOT_EXTENSION_ID'] === 'string' && env['TABPILOT_EXTENSION_ID'] !== ''
-      ? env['TABPILOT_EXTENSION_ID']
-      : DEFAULT_EXTENSION_ID);
+  const requestedIds = (options.extensionId ?? env['TABPILOT_EXTENSION_ID'] ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => id !== '');
+  const badId = requestedIds.find((id) => !/^[a-p]{32}$/.test(id));
+  if (badId !== undefined) {
+    throw new Error(`"${badId}" is not an extension id — copy the 32 letters from chrome://extensions`);
+  }
   // A standalone binary installs a copy of itself instead of a Node launcher.
   const sourceBin =
     options.sourceBin ?? (standaloneBinary() === undefined ? undefined : process.execPath);
@@ -374,7 +378,7 @@ export function resolveInstallerOptions(options: InstallerOptions = {}): Resolve
     platform,
     dryRun: options.dryRun ?? false,
     yes: options.yes ?? false,
-    extensionId,
+    extensionIds: requestedIds,
     binPath: path.resolve(options.binPath ?? path.join(tabpilotDir, 'bin', 'tabpilot')),
     cliEntry: path.resolve(options.cliEntry ?? resolveCliEntry()),
     nodePath: options.nodePath ?? process.execPath,
@@ -477,7 +481,8 @@ function writeManagedFile(
   }
 
   const diff = lineDiff(current ?? '', content);
-  if (diff !== '') {
+  // A new file is listed by name; only changes to an existing file need a diff.
+  if (diff !== '' && (current !== undefined || report.dryRun)) {
     report.diffs.push({ path: filePath, diff });
   }
 
@@ -611,17 +616,35 @@ function detectedBrowsers(
   return found;
 }
 
+/** Real extension ids an installed native-host manifest already allows. */
+function installedExtensionIds(manifestPath: string): string[] {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    const origins = Array.isArray(manifest['allowed_origins']) ? manifest['allowed_origins'] : [];
+    return origins
+      .map(extensionIdFromOrigin)
+      .filter((id): id is string => id !== undefined && id !== DEFAULT_EXTENSION_ID);
+  } catch {
+    return [];
+  }
+}
+
 function nativeHostManifest(
   ctx: ResolvedInstallerOptions,
   wrapperPath: string,
+  manifestPath: string,
 ): string {
+  // Without an explicit id, keep the working ones: replacing them with the
+  // placeholder would disconnect the browser.
+  const wanted = ctx.extensionIds.length > 0 ? ctx.extensionIds : installedExtensionIds(manifestPath);
+  const ids = wanted.length > 0 ? [...new Set(wanted)] : [DEFAULT_EXTENSION_ID];
   return `${JSON.stringify(
     {
       name: NATIVE_HOST_NAME,
       description: NATIVE_HOST_DESCRIPTION,
       path: wrapperPath,
       type: 'stdio',
-      allowed_origins: [`chrome-extension://${ctx.extensionId}/`],
+      allowed_origins: ids.map((id) => `chrome-extension://${id}/`),
     },
     null,
     2,
@@ -633,7 +656,6 @@ function installNativeHosts(
   report: InstallReport,
 ): void {
   const wrapperPath = path.join(path.dirname(ctx.binPath), 'tabpilot-host');
-  const manifest = nativeHostManifest(ctx, wrapperPath);
   const browsers = detectedBrowsers(ctx);
 
   if (browsers.length === 0) {
@@ -648,11 +670,13 @@ function installNativeHosts(
       continue;
     }
     const manifestPath = path.join(dir, 'NativeMessagingHosts', `${NATIVE_HOST_NAME}.json`);
+    const manifest = nativeHostManifest(ctx, wrapperPath, manifestPath);
     writeManagedFile(report, `native-host:${spec.browser}`, manifestPath, manifest);
   }
 
   if (ctx.platform === 'win32') {
     const manifestPath = path.join(ctx.homeDir, '.tabpilot', 'native-messaging', `${NATIVE_HOST_NAME}.json`);
+    const manifest = nativeHostManifest(ctx, wrapperPath, manifestPath);
     writeManagedFile(report, 'native-host', manifestPath, manifest);
     for (const { spec } of browsers) {
       action(
@@ -1266,7 +1290,17 @@ export async function runDoctor(options: InstallerOptions = {}): Promise<DoctorR
   }
 
   if (fs.existsSync(ctx.binPath) && isExecutable(ctx.binPath)) {
-    doctorCheck(checks, 'binary', 'PASS', ctx.binPath);
+    // After a package-manager upgrade, Chrome still starts the installed copy.
+    const stale =
+      ctx.sourceBin !== undefined &&
+      fs.existsSync(ctx.sourceBin) &&
+      !fs.readFileSync(ctx.sourceBin).equals(fs.readFileSync(ctx.binPath));
+    doctorCheck(
+      checks,
+      'binary',
+      stale ? 'WARN' : 'PASS',
+      stale ? `${ctx.binPath} differs from the version you ran — run "tabpilot install"` : ctx.binPath,
+    );
   } else if (fs.existsSync(ctx.binPath)) {
     doctorCheck(checks, 'binary', 'WARN', `${ctx.binPath} is not executable`);
   } else {
@@ -1426,6 +1460,17 @@ export async function runDoctor(options: InstallerOptions = {}): Promise<DoctorR
           'PASS',
           `${browsersListed.length} connected browser profile(s)`,
         );
+        for (const entry of browsersListed) {
+          const browser = entry as Record<string, unknown>;
+          const label = String(browser['browserAlias'] ?? browser['browserId']);
+          const warning = browser['versionWarning'];
+          doctorCheck(
+            checks,
+            `extension-version:${label}`,
+            typeof warning === 'string' ? 'WARN' : 'PASS',
+            typeof warning === 'string' ? warning : `extension ${String(browser['extVersion'])}`,
+          );
+        }
       } else {
         doctorCheck(
           checks,

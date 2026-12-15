@@ -31,6 +31,7 @@ import {
   TabPilotErrorCode,
   TOOL_INPUT_SCHEMAS,
   TOOL_NAMES,
+  versionMismatchHint,
 } from '@tabpilot/protocol';
 
 import { AuditLogger, type AuditStatus } from './audit.js';
@@ -856,7 +857,9 @@ export class TabPilotDaemon {
     args: Record<string, unknown>,
   ): Promise<ToolResultPayload> | ToolResultPayload {
     if (tool === 'list_browsers') {
-      const browsers = this.sessions.listBrowsers().map((browser) => ({
+      const browsers = this.sessions.listBrowsers().map((browser) => {
+        const versionWarning = versionMismatchHint(browser.extVersion, this.version);
+        return {
         browserId: browser.browserId,
         ...(browser.browserAlias === undefined
           ? {}
@@ -865,7 +868,9 @@ export class TabPilotDaemon {
         profile: browser.profile,
         focused: browser.focused,
         extVersion: browser.extVersion,
-      }));
+        ...(versionWarning === undefined ? {} : { versionWarning }),
+        };
+      });
       return { ok: true, result: { browsers }, _meta: { untrusted: false } };
     }
 

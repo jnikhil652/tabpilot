@@ -3,8 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { CLI_VERSION } from '../src/version.js';
 import {
   executeSavedFlow,
+  matchBrowser,
+  pickBrowser,
   flowListOutput,
   getFlowsDir,
   removeFlow,
@@ -95,7 +98,7 @@ describe('saved flows', () => {
     const call: FlowToolCall = async (tool) => {
       calls.push(tool);
       if (tool === 'select_browser') return { ok: true, result: { browserId: flow.browserId } };
-      if (tool === 'list_browsers') return { ok: true, result: { browsers: [{ browserId: flow.browserId, extVersion: '0.3.0' }] } };
+      if (tool === 'list_browsers') return { ok: true, result: { browsers: [{ browserId: flow.browserId, extVersion: CLI_VERSION }] } };
       if (tool === 'tabs_context') {
         contextCount += 1;
         return { ok: true, result: { tabs: [{ tabId: 7, url: flow.startUrl }] } };
@@ -118,7 +121,7 @@ describe('saved flows', () => {
     const call: FlowToolCall = async (tool, args) => {
       calls.push({ tool, args });
       if (tool === 'select_browser') return { ok: true, result: { browserId: flow.browserId } };
-      if (tool === 'list_browsers') return { ok: true, result: { browsers: [{ browserId: flow.browserId, extVersion: '0.3.0' }] } };
+      if (tool === 'list_browsers') return { ok: true, result: { browsers: [{ browserId: flow.browserId, extVersion: CLI_VERSION }] } };
       if (tool === 'tabs_context') return { ok: true, result: { tabs: currentUrl === 'about:blank' ? [] : [{ tabId: 11, url: currentUrl }] } };
       if (tool === 'tabs_create') return { ok: true, result: { tabId: 11, url: 'about:blank' } };
       if (tool === 'navigate') { currentUrl = String(args?.['url']); return { ok: true, result: { navigated: true } }; }
@@ -175,7 +178,7 @@ describe('saved flows', () => {
     const call: FlowToolCall = async (tool, args) => {
       if (tool === 'select_browser') return { ok: true, result: {} };
       if (tool === 'list_browsers')
-        return { ok: true, result: { browsers: [{ browserId: flow.browserId, extVersion: '0.3.0' }] } };
+        return { ok: true, result: { browsers: [{ browserId: flow.browserId, extVersion: CLI_VERSION }] } };
       if (tool === 'tabs_context') return { ok: true, result: { tabs: [{ tabId: 7, url }] } };
       if (tool === 'navigate') {
         url = String(args['url']);
@@ -270,6 +273,36 @@ describe('saved flows', () => {
         steps: [{ action: 'run', flow: 'app-login', inputs: { password: '{{inputs.nope}}' } }],
       }).success,
     ).toBe(false);
+  });
+
+  it('makes browserId optional in schema 2 only', () => {
+    const { browserId: _browserId, ...portable } = flow;
+    expect(SavedFlowSchema.safeParse(portable).success).toBe(false);
+    expect(SavedFlowSchema.safeParse({ ...portable, schemaVersion: 2 }).success).toBe(true);
+  });
+
+  it('accepts flows for older versions and rejects newer ones', () => {
+    setHome();
+    const source = path.join(tempHome, 'flow.json');
+    fs.writeFileSync(source, JSON.stringify({ ...flow, minTabPilotVersion: '0.1.0' }));
+    expect(saveFlow(source).name).toBe('create-note');
+    fs.writeFileSync(source, JSON.stringify({ ...flow, minTabPilotVersion: '99.0.0' }));
+    expect(() => saveFlow(source)).toThrow('requires TabPilot 99.0.0');
+  });
+
+  it('picks the profile in order and never guesses', () => {
+    const work = { browserId: 'br_1', browserAlias: 'Work' };
+    const home = { browserId: 'br_2', browserAlias: 'Home' };
+    const both = [work, home];
+    expect(pickBrowser(both, { flag: 'home', binding: 'br_1', declared: 'br_1' })).toBe('br_2');
+    expect(pickBrowser(both, { binding: 'br_2', declared: 'br_1' })).toBe('br_2');
+    expect(pickBrowser(both, { declared: 'br_1' })).toBe('br_1');
+    expect(pickBrowser([home], {})).toBe('br_2');
+    expect(() => pickBrowser(both, {})).toThrow('several browser profiles');
+    expect(() => pickBrowser([], {})).toThrow('no browser is connected');
+    // A missing choice must not fall back to the one that is connected.
+    expect(() => pickBrowser([home], { binding: 'br_1' })).toThrow('no connected browser profile');
+    expect(() => matchBrowser([work, { ...home, browserAlias: 'work' }], 'work')).toThrow('more than one');
   });
 
   it('requires called flows at save time and keeps them while a caller is installed', () => {

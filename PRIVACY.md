@@ -1,0 +1,44 @@
+# TabPilot privacy policy
+
+Last updated: 2026-12-15
+
+TabPilot lets a coding agent that you run on your computer control tabs in your
+browser. It has no account, no analytics and no TabPilot server.
+
+## What TabPilot handles
+
+When your agent asks for it, the extension reads content from tabs in that
+agent's tab group: page text, page structure, screenshots, console messages,
+network requests, and the results of clicks and typing. Site approvals,
+settings and an optional profile name are kept in the browser's local storage.
+
+## Where it goes
+
+The extension sends results only to the TabPilot program on your own computer,
+through the browser's native messaging. That program passes them to the agent
+that asked.
+
+**Your agent is separate software.** If it uses an online AI model, it may send
+page content to that provider under the provider's own privacy terms. Choose the
+sites you approve with that in mind.
+
+The TabPilot developer does not receive, sell or share your data.
+
+## What is stored on your computer
+
+- An activity log in `~/.tabpilot/audit`: the time, agent, action and any
+  address your agent opened. Text typed into pages is left out.
+- Flows you save, in `~/.tabpilot/flows`.
+- Files you export, such as recordings, in your downloads folder.
+
+Delete `~/.tabpilot` and remove the extension to erase all of it, apart from
+files you exported.
+
+## Your controls
+
+Each new site needs your approval unless you turn approvals off. You can block
+sites, stop all agents at once, and review activity in the side panel.
+
+## Contact
+
+Questions and reports: https://github.com/jnikhil652/tabpilot/issues

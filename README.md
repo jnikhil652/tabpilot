@@ -45,27 +45,43 @@ Wire format: [`docs/PROTOCOL.md`](docs/PROTOCOL.md). Design: [`docs/PLAN.md`](do
 
 ## Quickstart
 
+### Install on macOS or Linux
+
+```bash
+brew install jnikhil652/tap/tabpilot
+```
+
+Then add the extension:
+
+1. Download `tabpilot-extension-<version>.zip` from the [latest release](https://github.com/jnikhil652/tabpilot/releases/latest) and unzip it somewhere permanent.
+2. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select the unzipped `dist` folder.
+3. Copy the extension's id from that page and connect it:
+
+```bash
+tabpilot install --extension-id <id>
+tabpilot doctor
+```
+
+Later `tabpilot install` runs keep the id. After `brew upgrade tabpilot`, run `tabpilot install` again. `tabpilot doctor` tells you when the installed copy, the daemon or the extension in any browser profile is a different version.
+
+Every release also has standalone binaries for macOS, Linux and Windows, plus `SHA256SUMS`. They need no Node.js. Windows native messaging is not set up automatically yet.
+
+### Build from source
+
 Requirements: Node.js 22 or newer, pnpm 12 (see `packageManager` in `package.json`), and a Chromium browser.
 
 ```bash
 pnpm install && pnpm build
 ```
 
-Load the unpacked extension:
-
-1. Open the browser's extensions page and turn on developer mode.
-2. Choose **Load unpacked** and select `packages/extension/dist`.
-3. Note the extension id. If it is not the id baked into the build, set `TABPILOT_EXTENSION_ID` before install so the native-host manifest's `allowed_origins` matches.
-
-Install the CLI, native host, and shared skill (no MCP config edits), then check the path end to end:
+Load `packages/extension/dist` as an unpacked extension, then use its id:
 
 ```bash
-node packages/cli/dist/index.js install
+node packages/cli/dist/index.js install --extension-id <id>
 tabpilot doctor
-tabpilot doctor --restart
 ```
 
-`tabpilot install` writes a Node launcher to `~/.tabpilot/bin/tabpilot` (pointing at the built CLI), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that binary exists). After that, `tabpilot` is on `PATH` (open a new shell if `~/.local/bin` was not already there). Agents with the skill call `tabpilot <tool>` directly.
+`tabpilot install` writes `~/.tabpilot/bin/tabpilot` (a Node launcher from source, or a copy of the standalone binary), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that file exists). Agents with the skill call `tabpilot <tool>` directly.
 
 `tabpilot doctor` prints the CLI version and the broker's `daemonVersion` from `hello_ack`. A missing or different version means a stale broker is still bound to `~/.tabpilot/run.sock`. `tabpilot doctor --restart` sends `shutdown` and starts the current build. The CLI also restarts a stale broker once, by itself, after `hello`. A socket connect that fails with EACCES or EPERM is `PERMISSION_DENIED` (often an agent sandbox blocking Unix sockets) and is not reported as a missing daemon.
 

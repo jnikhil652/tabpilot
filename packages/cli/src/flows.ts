@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import type { ToolName } from '@tabpilot/protocol';
+import { compareVersions, type ToolName } from '@tabpilot/protocol';
 import { DaemonClient } from './client.js';
 import { ensurePrivateDir, getTabPilotHome } from './paths.js';
 import { CLI_VERSION } from './version.js';
@@ -53,13 +53,14 @@ const FlowStep = z.discriminatedUnion('action', [
 ]);
 export const SavedFlowSchema = z
   .object({
-    schemaVersion: z.literal(1),
+    /** Version 2 makes `browserId` optional, so a flow can be shared. */
+    schemaVersion: z.union([z.literal(1), z.literal(2)]),
     revision: z.number().int().positive(),
     minTabPilotVersion: z.string().regex(/^\d+\.\d+\.\d+$/),
     name: Name,
     description: z.string().min(1).max(240),
     origin: z.string().url(),
-    browserId: z.string().min(1),
+    browserId: z.string().min(1).optional(),
     startUrl: z.string().url(),
     inputs: z.record(InputKey, InputDecl),
     /** Already done? Skip the steps, but still verify the postcondition. */
@@ -75,6 +76,12 @@ export const SavedFlowSchema = z
   })
   .strict()
   .superRefine((flow, ctx) => {
+    if (flow.schemaVersion === 1 && flow.browserId === undefined)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['browserId'],
+        message: 'schemaVersion 1 requires browserId; use schemaVersion 2 to leave it out',
+      });
     try {
       if (new URL(flow.startUrl).origin !== new URL(flow.origin).origin)
         ctx.addIssue({
@@ -158,6 +165,23 @@ type RunStep = Extract<SavedFlow['steps'][number], { action: 'run' }>;
 export function getFlowsDir(): string {
   return path.join(getTabPilotHome(), 'flows');
 }
+/** Browser profile per flow on this machine. Kept out of the flow files. */
+function bindingsPath(): string {
+  return path.join(getTabPilotHome(), 'flow-browsers.json');
+}
+function readBindings(): Record<string, string> {
+  if (!fs.existsSync(bindingsPath())) return {};
+  return z
+    .record(z.string(), z.string())
+    .parse(parseJson(fs.readFileSync(bindingsPath(), 'utf8'), 'flow-browsers.json'));
+}
+function setBinding(name: string, browserId: string | undefined): void {
+  const { [name]: previous, ...rest } = readBindings();
+  if (previous === browserId) return;
+  ensurePrivateDir(getTabPilotHome());
+  const next = browserId === undefined ? rest : { ...rest, [name]: browserId };
+  atomicWrite(bindingsPath(), `${JSON.stringify(next, null, 2)}\n`);
+}
 function flowPath(name: string): string {
   return path.join(getFlowsDir(), `${name}.json`);
 }
@@ -203,11 +227,15 @@ export function resolveFlowCalls(
       const child = flows.get(step.flow) ?? load(step.flow);
       flows.set(step.flow, child);
       const label = `flow "${flow.name}" cannot call "${child.name}"`;
-      if (compareVersion(child.minTabPilotVersion, CLI_VERSION) > 0)
+      if (compareVersions(child.minTabPilotVersion, CLI_VERSION) > 0)
         throw new Error(`${label}: it requires TabPilot ${child.minTabPilotVersion} or later`);
       if (new URL(child.origin).origin !== new URL(flow.origin).origin)
         throw new Error(`${label}: both must use the same origin`);
-      if (child.browserId !== flow.browserId)
+      if (
+        child.browserId !== undefined &&
+        flow.browserId !== undefined &&
+        child.browserId !== flow.browserId
+      )
         throw new Error(`${label}: both must use the same browserId`);
       for (const key of Object.keys(step.inputs ?? {}))
         if (!Object.hasOwn(child.inputs, key)) throw new Error(`${label}: it has no input ${key}`);
@@ -324,9 +352,8 @@ export function saveFlow(source: string): SavedFlow {
       `invalid flow: ${result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
     );
   const flow = result.data;
-  if (compareVersion(flow.minTabPilotVersion, CLI_VERSION) !== 0) {
-    throw new Error(`new flows must target the current TabPilot version ${CLI_VERSION}`);
-  }
+  if (compareVersions(flow.minTabPilotVersion, CLI_VERSION) > 0)
+    throw new Error(`flow requires TabPilot ${flow.minTabPilotVersion} or later`);
   resolveFlowCalls(flow);
   ensurePrivateDir(getFlowsDir());
   atomicWrite(flowPath(flow.name), `${JSON.stringify(flow, null, 2)}\n`);
@@ -342,13 +369,8 @@ export function removeFlow(name: string): void {
   if (callers.length > 0)
     throw new Error(`flow "${name}" is still called by: ${callers.join(', ')}`);
   fs.rmSync(flowPath(name));
+  setBinding(name, undefined);
   refreshIndex();
-}
-function compareVersion(a: string, b: string): number {
-  const aa = a.split('.').map(Number);
-  const bb = b.split('.').map(Number);
-  for (let i = 0; i < 3; i++) if ((aa[i] ?? 0) !== (bb[i] ?? 0)) return (aa[i] ?? 0) - (bb[i] ?? 0);
-  return 0;
 }
 function validateInputs(flow: SavedFlow, raw: unknown): Record<string, unknown> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
@@ -414,8 +436,9 @@ export async function executeSavedFlow(
   flow: SavedFlow,
   inputs: Record<string, unknown>,
   call: FlowToolCall,
-  options: { tabId?: number; flows?: ReadonlyMap<string, SavedFlow> },
+  options: { tabId?: number; browserId?: string; flows?: ReadonlyMap<string, SavedFlow> },
 ): Promise<{ completedSteps: number; postcondition: string; skippedFlows?: string[] }> {
+  const browserId = options.browserId ?? flow.browserId;
   let tabId: number | undefined;
   let mayWrite = false;
   const skippedFlows: string[] = [];
@@ -476,23 +499,22 @@ export async function executeSavedFlow(
     throw new Error('skipIf check failed');
   };
   const openStartTab = async (): Promise<void> => {
-    const selected = await call('select_browser', {
-      browserId: flow.browserId,
-    });
+    if (browserId === undefined) throw new Error('no browser profile was chosen for this flow');
+    const selected = await call('select_browser', { browserId });
     if (!selected.ok) throw new Error('could not pin the required browser profile');
     const browsers = await call('list_browsers', {});
     const available = object(browsers.result)['browsers'];
     const profile = Array.isArray(available)
-      ? available.map(object).find((b) => b.browserId === flow.browserId)
+      ? available.map(object).find((b) => b.browserId === browserId)
       : undefined;
     if (
       !browsers.ok ||
       profile === undefined ||
       typeof profile['extVersion'] !== 'string' ||
-      compareVersion(profile['extVersion'], CLI_VERSION) < 0
+      compareVersions(profile['extVersion'], CLI_VERSION) < 0
     ) {
       throw new Error(
-        `required browser profile ${flow.browserId} is not connected with a TabPilot ${CLI_VERSION} extension`,
+        `required browser profile ${browserId} is not connected with a TabPilot ${CLI_VERSION} extension`,
       );
     }
     const context = await call('tabs_context', {});
@@ -606,6 +628,88 @@ export async function executeSavedFlow(
   };
 }
 
+interface BrowserProfile {
+  browserId: string;
+  browserAlias?: string;
+}
+const profileLabel = (b: BrowserProfile): string =>
+  b.browserAlias === undefined ? b.browserId : `${b.browserAlias} (${b.browserId})`;
+
+/** Exact id first, then a case-insensitive alias that matches one profile. */
+export function matchBrowser(profiles: readonly BrowserProfile[], selector: string): BrowserProfile {
+  const exact = profiles.find((b) => b.browserId === selector);
+  if (exact !== undefined) return exact;
+  const named = profiles.filter((b) => b.browserAlias?.toLowerCase() === selector.toLowerCase());
+  if (named.length === 1) return named[0]!;
+  throw new Error(
+    `${named.length === 0 ? 'no connected' : 'more than one'} browser profile matches "${selector}"; connected: ${profiles.map(profileLabel).join(', ') || 'none'}`,
+  );
+}
+
+/**
+ * Which profile runs the flow: `--browser`, then this machine's binding, then
+ * the id in the flow, then the only connected profile. Never guesses.
+ */
+export function pickBrowser(
+  profiles: readonly BrowserProfile[],
+  choice: { flag?: string; binding?: string; declared?: string },
+): string {
+  const selector = choice.flag ?? choice.binding ?? choice.declared;
+  if (selector !== undefined) return matchBrowser(profiles, selector).browserId;
+  if (profiles.length === 1) return profiles[0]!.browserId;
+  throw new Error(
+    profiles.length === 0
+      ? 'no browser is connected — open Chrome with the TabPilot extension'
+      : `several browser profiles are connected; pass --browser or run "tabpilot flow bind": ${profiles.map(profileLabel).join(', ')}`,
+  );
+}
+async function connectedProfiles(client: DaemonClient): Promise<BrowserProfile[]> {
+  const listed = await client.callTool('list_browsers', {});
+  const browsers = object(listed.result)['browsers'];
+  if (!listed.ok || !Array.isArray(browsers)) throw new Error('could not list browser profiles');
+  return browsers.map(object).map((b) => ({
+    browserId: String(b['browserId']),
+    ...(typeof b['browserAlias'] === 'string' ? { browserAlias: b['browserAlias'] } : {}),
+  }));
+}
+async function chooseBrowser(
+  client: DaemonClient,
+  flow: SavedFlow,
+  flows: ReadonlyMap<string, SavedFlow>,
+  flag: string | undefined,
+): Promise<string> {
+  const bindings = readBindings();
+  // A called flow may be the only one that names a profile.
+  const called = [...flows.values()].find((f) => f.browserId !== undefined)?.browserId;
+  const declared = flow.browserId ?? called;
+  const binding = Object.hasOwn(bindings, flow.name) ? bindings[flow.name] : undefined;
+  return pickBrowser(await connectedProfiles(client), {
+    ...(flag === undefined ? {} : { flag }),
+    ...(binding === undefined ? {} : { binding }),
+    ...(declared === undefined ? {} : { declared }),
+  });
+}
+
+/** Remember which profile runs a flow on this machine. No selector clears it. */
+export async function bindFlow(name: string, selector?: string): Promise<string | undefined> {
+  if (!Name.safeParse(name).success)
+    throw new Error('flow name must be lowercase letters, digits, and hyphens');
+  loadFlow(name);
+  if (selector === undefined) {
+    setBinding(name, undefined);
+    return undefined;
+  }
+  const client = new DaemonClient({ agentName: 'tabpilot-cli' });
+  try {
+    await client.connect();
+    const { browserId } = matchBrowser(await connectedProfiles(client), selector);
+    setBinding(name, browserId);
+    return browserId;
+  } finally {
+    client.close();
+  }
+}
+
 export async function runFlow(
   name: string,
   inputJson: string,
@@ -625,12 +729,8 @@ export async function runFlow(
     if (!Name.safeParse(name).success)
       throw new Error('flow name must be lowercase letters, digits, and hyphens');
     const parsed = loadFlow(name);
-    if (compareVersion(parsed.minTabPilotVersion, CLI_VERSION) > 0)
+    if (compareVersions(parsed.minTabPilotVersion, CLI_VERSION) > 0)
       throw new Error(`flow requires TabPilot ${parsed.minTabPilotVersion} or later`);
-    if (options.browser !== undefined && options.browser !== parsed.browserId)
-      throw new Error(
-        'the flow requires a different browserId; --browser must match the flow profile',
-      );
     const inputs = validateInputs(parsed, parseJson(inputJson, '--input'));
     const flows = resolveFlowCalls(parsed);
     client = new DaemonClient({
@@ -638,6 +738,7 @@ export async function runFlow(
       ...(options.session ? { sessionName: options.session } : {}),
     });
     await client.connect();
+    const browserId = await chooseBrowser(client, parsed, flows, options.browser);
     const result = await executeSavedFlow(
       parsed,
       inputs,
@@ -646,11 +747,11 @@ export async function runFlow(
           tool,
           args,
           timeout,
-          tool === 'select_browser' ? {} : { expectedBrowserId: parsed.browserId },
+          tool === 'select_browser' ? {} : { expectedBrowserId: browserId },
         );
         return { ok: raw.ok, result: raw.result, error: raw.error };
       },
-      { ...options, flows },
+      { ...(options.tabId === undefined ? {} : { tabId: options.tabId }), browserId, flows },
     );
     out(`${JSON.stringify({ ok: true, flow: name, ...result })}\n`);
     return 0;
@@ -669,6 +770,7 @@ export async function runFlow(
 }
 
 export function flowListOutput(): string {
+  const bindings = readBindings();
   const flows = listFlows().map(
     ({ name, description, origin, inputs, revision, minTabPilotVersion }) => ({
       name,
@@ -677,6 +779,7 @@ export function flowListOutput(): string {
       inputs: Object.fromEntries(Object.entries(inputs).map(([key, value]) => [key, value.type])),
       revision,
       minTabPilotVersion,
+      ...(Object.hasOwn(bindings, name) ? { browserId: bindings[name] } : {}),
     }),
   );
   return `${JSON.stringify({ ok: true, flows, invalid: invalidInstalledFlows }, null, 2)}\n`;

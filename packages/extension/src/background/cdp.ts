@@ -703,7 +703,7 @@ export class CdpManager {
     const entry: ConsoleEntry = {
       level,
       text: truncate(text),
-      ts: timestamp === undefined ? this.#now() : Math.round(timestamp * 1000),
+      ts: timestamp === undefined ? this.#now() : Math.round(timestamp),
     };
     const url = asString(params['url']);
     if (url !== undefined) {
@@ -724,7 +724,7 @@ export class CdpManager {
     const entry: ConsoleEntry = {
       level: 'error',
       text: truncate(description === undefined ? text : `${text}: ${description}`),
-      ts: timestamp === undefined ? this.#now() : Math.round(timestamp * 1000),
+      ts: timestamp === undefined ? this.#now() : Math.round(timestamp),
     };
     const url = asString(details['url']);
     if (url !== undefined) {

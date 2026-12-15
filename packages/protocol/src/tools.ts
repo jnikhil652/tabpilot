@@ -543,6 +543,8 @@ export const ListBrowsersOutputSchema = z.object({
       profile: z.string(),
       focused: z.boolean(),
       extVersion: z.string(),
+      /** Present when the extension and the CLI versions differ. */
+      versionWarning: z.string().optional(),
     }),
   ),
 });

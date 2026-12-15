@@ -16,6 +16,7 @@
 
 import {
   PROTOCOL_VERSION,
+  versionMismatchHint,
   type EventMessage,
   type ToolCallMessage,
   type ToolResultMessage,
@@ -32,6 +33,8 @@ export interface NativePortStatus {
   reconnectAttempt: number;
   queued: number;
   lastError?: string;
+  /** Set when this extension and the local daemon are different versions. */
+  versionWarning?: string;
 }
 
 export interface NativeRegistrationIdentity {
@@ -135,6 +138,7 @@ export class NativePortClient {
   #reconnectAttempt = 0;
   #reconnectTimer?: ReturnType<typeof setTimeout>;
   #lastError?: string;
+  #daemonVersion?: string;
   #toolCallHandler?: ToolCallHandler;
   #eventHandler?: EventHandler;
   #keepaliveStarted = false;
@@ -169,7 +173,12 @@ export class NativePortClient {
   }
 
   get status(): NativePortStatus {
+    const versionWarning =
+      this.connected && this.#daemonVersion !== undefined
+        ? versionMismatchHint(this.#registration.extVersion, this.#daemonVersion)
+        : undefined;
     return {
+      ...(versionWarning === undefined ? {} : { versionWarning }),
       connected: this.connected,
       reconnectAttempt: this.#reconnectAttempt,
       queued: this.#queue.length,
@@ -409,7 +418,10 @@ export class NativePortClient {
         return;
       }
       case 'pong':
+        return;
       case 'hello_ack': {
+        this.#daemonVersion =
+          typeof raw['daemonVersion'] === 'string' ? raw['daemonVersion'] : undefined;
         return;
       }
       case 'tool_call': {

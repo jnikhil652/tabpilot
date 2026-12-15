@@ -674,6 +674,23 @@ describe('installer, uninstaller and doctor', () => {
     expect(report.exitCode).toBe(0);
   });
 
+  it('keeps working extension ids when reinstalled without one', async () => {
+    const first = 'ffpgkodaedpnfpdpjmfepboplieleage';
+    const second = 'abcdefghijklmnopabcdefghijklmnoa';
+    const { extensionId: _extensionId, ...withoutExtensionId } = fixture.options;
+    await runInstall({ ...fixture.options, extensionId: `${first},${second}` });
+    const again = await runInstall(withoutExtensionId);
+    expect(again.actions.find((entry) => entry.kind === 'native-host:chrome')?.status).toBe('unchanged');
+    const file = again.actions.find((entry) => entry.kind === 'native-host:chrome')?.path ?? '';
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).allowed_origins).toEqual([
+      `chrome-extension://${first}/`,
+      `chrome-extension://${second}/`,
+    ]);
+    await expect(runInstall({ ...fixture.options, extensionId: 'not-an-id' })).rejects.toThrow(
+      'is not an extension id',
+    );
+  });
+
   it('doctor accepts a real extension id without --extension-id and warns on the placeholder', async () => {
     const realId = 'ffpgkodaedpnfpdpjmfepboplieleage';
     const { extensionId: _extensionId, ...withoutExtensionId } = fixture.options;
