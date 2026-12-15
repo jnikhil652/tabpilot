@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/index.js', 0o755)\"",
-    "build:bun": "bun build --compile --minify --sourcemap --outfile dist/tabpilot ./src/index.ts",
+    "build:bun": "bun build --compile --minify --sourcemap --outfile dist/tabpilot ./binary/entry.js",
     "test": "vitest run test",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

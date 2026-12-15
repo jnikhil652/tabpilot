@@ -31,6 +31,7 @@ import {
   StaleDaemonError,
   waitUntilDaemonDown,
 } from './client.js';
+import { standaloneBinary } from './binary.js';
 import { CLI_VERSION } from './version.js';
 
 export const NATIVE_HOST_NAME = 'com.tabpilot.host';
@@ -364,6 +365,9 @@ export function resolveInstallerOptions(options: InstallerOptions = {}): Resolve
     (typeof env['TABPILOT_EXTENSION_ID'] === 'string' && env['TABPILOT_EXTENSION_ID'] !== ''
       ? env['TABPILOT_EXTENSION_ID']
       : DEFAULT_EXTENSION_ID);
+  // A standalone binary installs a copy of itself instead of a Node launcher.
+  const sourceBin =
+    options.sourceBin ?? (standaloneBinary() === undefined ? undefined : process.execPath);
 
   return {
     homeDir,
@@ -374,7 +378,7 @@ export function resolveInstallerOptions(options: InstallerOptions = {}): Resolve
     binPath: path.resolve(options.binPath ?? path.join(tabpilotDir, 'bin', 'tabpilot')),
     cliEntry: path.resolve(options.cliEntry ?? resolveCliEntry()),
     nodePath: options.nodePath ?? process.execPath,
-    ...(options.sourceBin === undefined ? {} : { sourceBin: path.resolve(options.sourceBin) }),
+    ...(sourceBin === undefined ? {} : { sourceBin: path.resolve(sourceBin) }),
     ...(options.skillSourcePath === undefined
       ? {}
       : { skillSourcePath: path.resolve(options.skillSourcePath) }),
@@ -551,6 +555,8 @@ function installBinary(
       );
     } else {
       fs.mkdirSync(binDir, { recursive: true });
+      // Replace rather than overwrite: a running daemon may be executing this file.
+      fs.rmSync(ctx.binPath, { force: true });
       fs.copyFileSync(source, ctx.binPath);
       fs.chmodSync(ctx.binPath, 0o755);
       action(report, 'binary', ctx.binPath, current === undefined ? 'created' : 'updated');
@@ -877,10 +883,11 @@ async function installSkill(
   ctx: ResolvedInstallerOptions,
   report: InstallReport,
 ): Promise<void> {
-  const source = skillSource(ctx);
+  const embedded = ctx.skillSourcePath === undefined ? standaloneBinary()?.skill : undefined;
+  const source = embedded === undefined ? skillSource(ctx) : undefined;
   const destination = path.join(ctx.homeDir, '.agents', 'skills', 'tabpilot', 'SKILL.md');
 
-  if (source === undefined) {
+  if (embedded === undefined && source === undefined) {
     report.warnings.push(
       'skills/tabpilot/SKILL.md not found — skipping the shared agent skill',
     );
@@ -888,7 +895,7 @@ async function installSkill(
     return;
   }
 
-  const content = readText(source);
+  const content = embedded ?? readText(source!);
   if (content === undefined) {
     report.warnings.push(`cannot read ${source} — skipping the shared agent skill`);
     action(report, 'skill', destination, 'skipped', 'source unreadable');

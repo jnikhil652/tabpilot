@@ -72,11 +72,30 @@ jobs:
             case "$target" in
               *windows*) outfile="${outfile}.exe" ;;
             esac
-            if ! bun build --compile --minify --target="$target" --outfile "$outfile" ./src/index.ts; then
+            if ! bun build --compile --minify --target="$target" --outfile "$outfile" ./binary/entry.js; then
               echo "optional bun target $target failed"
             fi
           done
           ls -la dist
+
+      - name: Check the binary runs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          arch="$(uname -m)"; case "$arch" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
+          actual="$("packages/cli/dist/tabpilot-linux-${arch}" --version)"
+          if [ "$actual" != "$VERSION" ]; then
+            echo "expected version $VERSION, binary printed '$actual'"
+            exit 1
+          fi
+
+      - name: Write checksums
+        run: |
+          cp tabpilot-extension-*.zip packages/cli/dist/
+          cd packages/cli/dist
+          sha256sum tabpilot-* > ../../../SHA256SUMS
+          rm tabpilot-extension-*.zip
+          cat ../../../SHA256SUMS
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -84,6 +103,7 @@ jobs:
           name: tabpilot-release-${{ inputs.version }}
           path: |
             tabpilot-extension-*.zip
+            SHA256SUMS
             packages/cli/dist/tabpilot
             packages/cli/dist/tabpilot-*
           if-no-files-found: error
@@ -98,6 +118,7 @@ jobs:
           if [ -f "$zip" ]; then
             files+=("$zip")
           fi
+          files+=("SHA256SUMS")
           for bin in packages/cli/dist/tabpilot packages/cli/dist/tabpilot-*; do
             if [ -f "$bin" ]; then
               files+=("$bin")

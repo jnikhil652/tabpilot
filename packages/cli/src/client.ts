@@ -37,6 +37,7 @@ import {
   type ToolResultMessage,
 } from '@tabpilot/protocol';
 
+import { standaloneBinary } from './binary.js';
 import { getSocketPath } from './paths.js';
 import { CLI_VERSION } from './version.js';
 
@@ -287,7 +288,9 @@ function daemonEnvironment(socketPath: string): NodeJS.ProcessEnv {
 }
 
 function defaultSpawnDaemon(options: DaemonSpawnOptions): void {
-  const child = spawn(options.nodePath, [options.cliEntry, 'daemon'], {
+  // A standalone binary is its own entry; there is no script path to pass.
+  const args = standaloneBinary() === undefined ? [options.cliEntry, 'daemon'] : ['daemon'];
+  const child = spawn(options.nodePath, args, {
     detached: true,
     stdio: 'ignore',
     env: daemonEnvironment(options.socketPath),
