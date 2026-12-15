@@ -2,6 +2,8 @@
 export interface StandaloneBinary {
   /** Contents of `skills/tabpilot/SKILL.md` at build time. */
   skill: string;
+  /** Contents of `flows/packs/*.json` at build time. */
+  packs: unknown[];
 }
 
 export function standaloneBinary(): StandaloneBinary | undefined {

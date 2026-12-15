@@ -19,6 +19,19 @@ function urlPattern(value: string): string {
   return `new RegExp(${lit(source)}, 'i')`;
 }
 
+/** A value that may hold input references, as an expression. */
+function expr(value: string, names: Record<string, string>, encode: boolean): string {
+  const parts = value.split(/\{\{inputs\.(\w+)\}\}/);
+  if (parts.length === 1) return lit(value);
+  return parts
+    .flatMap((part, i) => {
+      if (i % 2 === 0) return part === '' ? [] : [lit(part)];
+      const input = `inputs.${names[part]!}`;
+      return [encode ? `encodeURIComponent(${input})` : input];
+    })
+    .join(' + ');
+}
+
 type Condition = SavedFlow['postcondition'];
 const expectation = ({ kind, value }: Condition, timeout: number): string =>
   kind === 'url'
@@ -34,12 +47,14 @@ export function exportPlaywright(
   const body: string[] = [];
   const write = (depth: number, line: string): void => void body.push(`${'  '.repeat(depth)}${line}`);
 
-  const locator = ({ role, name }: { role: string; name: string }): string => {
+  const locator = (target: { role: string; name: string }, names: Record<string, string>): string => {
+    const { role } = target;
+    const name = expr(target.name, names, false);
     if (role === 'textbox') {
       used.add('field');
-      return `field(page, ${lit(name)})`;
+      return `field(page, ${name})`;
     }
-    return `page.getByRole(${lit(role)}, { name: ${lit(name)}, exact: true })`;
+    return `page.getByRole(${lit(role)}, { name: ${name}, exact: true })`;
   };
   /** `names` maps this flow's inputs to the exported flow's inputs. */
   const steps = (current: SavedFlow, names: Record<string, string>, depth: number, prefix: string): void => {
@@ -50,13 +65,13 @@ export function exportPlaywright(
       inner += 1;
     }
     for (const step of current.steps) {
-      if (step.action === 'navigate') write(inner, `await page.goto(${lit(step.url)});`);
+      if (step.action === 'navigate') write(inner, `await page.goto(${expr(step.url, names, true)});`);
       else if (step.action === 'wait')
         write(inner, `await ${expectation(step.condition, step.timeoutMs ?? 15000)};`);
-      else if (step.action === 'click') write(inner, `await ${locator(step.target)}.click();`);
+      else if (step.action === 'click') write(inner, `await ${locator(step.target, names)}.click();`);
       else if (step.action === 'fill') {
         const key = /^\{\{inputs\.(\w+)\}\}$/.exec(step.value)![1]!;
-        write(inner, `await ${locator(step.target)}.fill(inputs.${names[key]!});`);
+        write(inner, `await ${locator(step.target, names)}.fill(inputs.${names[key]!});`);
       } else if (step.action === 'extract') {
         used.add('outputs');
         const name = lit(`${prefix}${step.output}`);
@@ -65,22 +80,24 @@ export function exportPlaywright(
           write(inner, `expect(outputs[${name}], 'text to read was not found').toBeDefined();`);
         } else if (step.as === 'table') {
           used.add('table');
-          write(inner, `outputs[${name}] = await table(${locator(step.target!)});`);
-        } else write(inner, `outputs[${name}] = (await ${locator(step.target!)}.innerText()).trim();`);
+          write(inner, `outputs[${name}] = await table(${locator(step.target!, names)});`);
+        } else write(inner, `outputs[${name}] = (await ${locator(step.target!, names)}.innerText()).trim();`);
       } else {
         const child = flows.get(step.flow)!;
         write(inner, `// Flow "${child.name}"`);
-        write(inner, `if (page.url() !== ${lit(child.startUrl)}) await page.goto(${lit(child.startUrl)});`);
         const mapped = Object.fromEntries(
           Object.keys(child.inputs).map((key) => [key, names[callerInput(step, key)]!]),
         );
+        const start = expr(child.startUrl, mapped, true);
+        write(inner, `if (page.url() !== ${start}) await page.goto(${start});`);
         steps(child, mapped, inner, `${prefix}${child.name}.`);
       }
     }
     if (current.skipIf !== undefined) write(depth, '}');
     write(depth, `await ${expectation(current.postcondition, 15000)};`);
   };
-  steps(flow, Object.fromEntries(inputs.map((key) => [key, key])), 1, '');
+  const own = Object.fromEntries(inputs.map((key) => [key, key]));
+  steps(flow, own, 1, '');
 
   const all = [flow, ...flows.values()];
   const helpers: string[] = [];
@@ -114,7 +131,7 @@ function field(page: Page, name: string): Locator {
 import { expect, test${types} } from '@playwright/test';
 
 ${helpers.map((h) => `${h}\n\n`).join('')}test(${lit(flow.description)}, async ({ page }) => {
-${inputs.length === 0 ? '' : `  const inputs = {\n${inputs.map((key) => `    ${key}: env(${lit(envName(key))}),`).join('\n')}\n  };\n`}${used.has('outputs') ? '  const outputs: Record<string, unknown> = {};\n' : ''}  await page.goto(${lit(flow.startUrl)});
+${inputs.length === 0 ? '' : `  const inputs = {\n${inputs.map((key) => `    ${key}: env(${lit(envName(key))}),`).join('\n')}\n  };\n`}${used.has('outputs') ? '  const outputs: Record<string, unknown> = {};\n' : ''}  await page.goto(${expr(flow.startUrl, own, true)});
 ${body.join('\n')}
 ${used.has('outputs') ? "  await test.info().attach('outputs', { body: JSON.stringify(outputs, null, 2) });\n" : ''}});
 `;

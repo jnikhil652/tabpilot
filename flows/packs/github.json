@@ -1,0 +1,121 @@
+{
+  "name": "github",
+  "description": "Look up releases, workflow runs and issue counts of a GitHub repository.",
+  "needs": "Nothing for public repositories. Sign in to GitHub for private ones.",
+  "changesData": false,
+  "testedOn": "2026-12-15",
+  "flows": [
+    {
+      "schemaVersion": 2,
+      "revision": 1,
+      "minTabPilotVersion": "0.8.0",
+      "name": "github-latest-release",
+      "description": "Read the latest release of a repository",
+      "origin": "https://github.com",
+      "startUrl": "https://github.com/{{inputs.owner}}/{{inputs.repo}}/releases/latest",
+      "inputs": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization"
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name"
+        }
+      },
+      "steps": [
+        {
+          "action": "wait",
+          "condition": {
+            "kind": "url",
+            "value": "/releases/tag/"
+          }
+        },
+        {
+          "action": "extract",
+          "output": "title",
+          "pattern": "^\\s*(\\S[^\\n]*)"
+        },
+        {
+          "action": "extract",
+          "output": "released",
+          "pattern": "released this\\s+([^\\n]+)"
+        }
+      ],
+      "postcondition": {
+        "kind": "url",
+        "value": "/releases/tag/"
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "revision": 1,
+      "minTabPilotVersion": "0.8.0",
+      "name": "github-workflow-runs",
+      "description": "Read the most recent GitHub Actions runs",
+      "origin": "https://github.com",
+      "startUrl": "https://github.com/{{inputs.owner}}/{{inputs.repo}}/actions",
+      "inputs": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization"
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name"
+        }
+      },
+      "steps": [
+        {
+          "action": "extract",
+          "output": "count",
+          "pattern": "([\\d,]+\\+?) workflow runs?"
+        },
+        {
+          "action": "extract",
+          "output": "runs",
+          "pattern": "(?:Actor|Branch)\\s+([\\s\\S]{20,6000})"
+        }
+      ],
+      "postcondition": {
+        "kind": "url",
+        "value": "/actions$"
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "revision": 1,
+      "minTabPilotVersion": "0.8.0",
+      "name": "github-issue-counts",
+      "description": "Read how many issues are open and closed",
+      "origin": "https://github.com",
+      "startUrl": "https://github.com/{{inputs.owner}}/{{inputs.repo}}/issues",
+      "inputs": {
+        "owner": {
+          "type": "string",
+          "description": "Account or organization"
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name"
+        }
+      },
+      "steps": [
+        {
+          "action": "extract",
+          "output": "open",
+          "pattern": "Open\\s*\\(?([\\d,]+)\\)?"
+        },
+        {
+          "action": "extract",
+          "output": "closed",
+          "pattern": "Closed\\s*\\(?([\\d,]+)\\)?"
+        }
+      ],
+      "postcondition": {
+        "kind": "url",
+        "value": "/issues"
+      }
+    }
+  ]
+}

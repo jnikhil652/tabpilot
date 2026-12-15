@@ -1,0 +1,65 @@
+{
+  "name": "vercel",
+  "description": "Read recent deployments and domains of your current Vercel team.",
+  "needs": "Sign in to Vercel. The flows read the team that Vercel opens by default.",
+  "changesData": false,
+  "testedOn": "2026-12-15",
+  "flows": [
+    {
+      "schemaVersion": 2,
+      "revision": 1,
+      "minTabPilotVersion": "0.8.0",
+      "name": "vercel-deployments",
+      "description": "Read the most recent deployments",
+      "origin": "https://vercel.com",
+      "startUrl": "https://vercel.com/d?to=%2F%5Bteam%5D%2F~%2Fdeployments",
+      "inputs": {},
+      "steps": [
+        {
+          "action": "wait",
+          "condition": {
+            "kind": "url",
+            "value": "/~/deployments"
+          }
+        },
+        {
+          "action": "extract",
+          "output": "deployments",
+          "pattern": "Add Filter\\s+(?:(?:Author|Environment|Status|Branch|Repository|Project)[^\\n]*\\s+)*([^\\n]+\\s+(?:Ready|Error|Building|Queued|Canceled|Initializing)\\s[\\s\\S]{0,15000}?)\\s+(?:Load More|Agent may make|Find\\s*$)"
+        }
+      ],
+      "postcondition": {
+        "kind": "url",
+        "value": "/~/deployments"
+      }
+    },
+    {
+      "schemaVersion": 2,
+      "revision": 1,
+      "minTabPilotVersion": "0.8.0",
+      "name": "vercel-domains",
+      "description": "Read the domains of the team",
+      "origin": "https://vercel.com",
+      "startUrl": "https://vercel.com/d?to=%2F%5Bteam%5D%2F~%2Fdomains",
+      "inputs": {},
+      "steps": [
+        {
+          "action": "wait",
+          "condition": {
+            "kind": "url",
+            "value": "/~/domains"
+          }
+        },
+        {
+          "action": "extract",
+          "output": "domains",
+          "pattern": "Select all\\s+([a-z0-9-]+(?:\\.[a-z0-9-]+)+\\s[\\s\\S]+?)\\s+(?:Agent may make|Find\\s*$)"
+        }
+      ],
+      "postcondition": {
+        "kind": "url",
+        "value": "/~/domains"
+      }
+    }
+  ]
+}

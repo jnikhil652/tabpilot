@@ -230,6 +230,7 @@ interface WindowLike {
 }
 
 interface WindowsApi {
+  create?(props: { url?: string }): Promise<{ tabs?: TabLike[] } | undefined>;
   getLastFocused?(query?: {
     populate?: boolean;
     windowTypes?: readonly string[];
@@ -420,7 +421,18 @@ export class TabGroupManager {
       props.windowId = windowId;
     }
 
-    const tab = await tabsApi.create(props);
+    let tab: Awaited<ReturnType<typeof tabsApi.create>>;
+    try {
+      tab = await tabsApi.create(props);
+    } catch (cause) {
+      // Chrome can run with every window closed. Open one, then use its tab.
+      const open = this.#chrome.windows?.create;
+      if (open === undefined || !/no current window/i.test(String(cause))) throw cause;
+      const opened = await open.call(this.#chrome.windows, props.url === undefined ? {} : { url: props.url });
+      const first = opened?.tabs?.[0];
+      if (first === undefined) throw cause;
+      tab = first;
+    }
     const tabId = tabIdOf(tab, 'tabs_create');
 
     await this.#placeInGroup(session, tabId);

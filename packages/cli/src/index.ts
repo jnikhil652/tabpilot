@@ -33,6 +33,7 @@ import { readSessionRun } from './journal.js';
 import { runMcpServer } from './mcp.js';
 import { getRunsDir } from './paths.js';
 import { notesCommand, reportCommand, usageCommand } from './extra-commands.js';
+import { packCommand } from './packs.js';
 import { exportPlaywright } from './playwright-export.js';
 import { deleteRun, renderReplay } from './replay.js';
 import { getRulesPath, readRules } from './rules.js';
@@ -341,7 +342,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const args = rest.slice(1);
       if (subcommand === 'help' || subcommand === undefined || wantsHelp(args)) {
         process.stdout.write(
-          'Usage: tabpilot flow list | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | check <name> [--session <name>] [--browser <alias|browserId>] | fix <name> --step <n> --role <role> --name <name> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | export <name> --playwright [--out <file>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
+          'Usage: tabpilot flow list | pack list | pack install <name> [--replace] | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | check <name> [--input <json>] [--session <name>] [--browser <alias|browserId>] | fix <name> --step <n> --role <role> --name <name> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | export <name> --playwright [--out <file>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
         );
         return 0;
       }
@@ -403,6 +404,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           process.stdout.write(
             `${JSON.stringify({ ok: true, file, problems: draft.problems, suggestedCheck: draft.suggestedCheck, steps: (draft.flow['steps'] as unknown[]).length, inputs: Object.keys(draft.flow['inputs'] as object) }, null, 2)}\n`,
           );
+          return 0;
+        }
+        if (subcommand === 'pack') {
+          process.stdout.write(`${JSON.stringify({ ok: true, ...packCommand(args) }, null, 2)}\n`);
           return 0;
         }
         if (subcommand === 'export') {
@@ -470,7 +475,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
               throw new Error(`invalid flow run option ${flag ?? ''}`);
             }
             i += 1;
-            if (flag === '--input' && !check) input = value;
+            if (flag === '--input') input = value;
             else if (flag === '--session') session = value;
             else if (flag === '--agent') agent = value;
             else if (flag === '--browser') browser = value;

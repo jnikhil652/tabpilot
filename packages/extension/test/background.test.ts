@@ -847,6 +847,19 @@ describe('TabGroupManager', () => {
     expect(groupUpdates.filter((update) => update.props['title'] !== undefined)).toHaveLength(2);
   });
 
+  it('opens a window when Chrome runs without one', async () => {
+    const { chromeApi } = createTabChrome();
+    const create = chromeApi.tabs.create.bind(chromeApi.tabs);
+    const windowless = {
+      ...chromeApi,
+      tabs: { ...chromeApi.tabs, create: () => Promise.reject(new Error('No current window')) },
+      windows: { create: async (props: { url?: string }) => ({ tabs: [await create(props)] }) },
+    };
+    const groups = new TabGroupManager({ chromeApi: windowless, cleanupDelayMs: 1_000 });
+    const tab = await groups.tabsCreate('sess_a3f', 'https://example.com/', true, { agentName: 'codex' });
+    expect((await groups.tabsContext('sess_a3f')).tabs.map((t) => t.tabId)).toEqual([tab.tabId]);
+  });
+
   it('isolates sessions and supports create, list, close, adopt and pin', async () => {
     const { chromeApi, groupUpdates, removed } = createTabChrome();
     const groups = new TabGroupManager({ chromeApi, now: () => 10, cleanupDelayMs: 1_000 });

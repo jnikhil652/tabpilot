@@ -134,6 +134,10 @@ tabpilot flow run <name> --input '{"title":"Hello"}' --session <name> --agent <a
 - **Inputs on the command line** can stay in shell history. Do not pass the
   user's real passwords unless they ask.
 
+**Packs:** `tabpilot flow pack list` shows ready-made read-only flows for GitHub, Vercel and
+Play Console; `flow pack install <name>` adds them. Flows can also use `{{inputs.name}}` in
+`startUrl`, `navigate` addresses and target names (needs `minTabPilotVersion` 0.8.0).
+
 ## Limits and handoff
 
 - **`POLICY_DENIED`:** the user's read-only mode, site rule or account check refused

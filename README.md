@@ -143,6 +143,17 @@ flow's name, inputs, and description.
 See the [saved-flow guide](docs/phases/phase-5-saved-flows.md) for the CLI and JSON
 definition format.
 
+## Flow packs
+
+Ready-made flows that read GitHub, Vercel and Google Play Console:
+
+```sh
+tabpilot flow pack list
+tabpilot flow pack install github
+```
+
+See [flow packs](docs/phases/phase-8-flow-packs.md) to use them or add one.
+
 ## Limits you control
 
 - **Read-only mode** lets agents look but not click or type.

@@ -1,0 +1,54 @@
+{
+  "name": "play-console",
+  "description": "Read the apps and their status in a Google Play developer account.",
+  "needs": "Sign in to Play Console. Give the developer account name exactly as the account list shows it.",
+  "changesData": false,
+  "testedOn": "2026-12-15",
+  "flows": [
+    {
+      "schemaVersion": 2,
+      "revision": 1,
+      "minTabPilotVersion": "0.8.0",
+      "name": "play-apps",
+      "description": "Read the apps of a developer account with their status",
+      "origin": "https://play.google.com",
+      "startUrl": "https://play.google.com/console/developers",
+      "inputs": {
+        "account": {
+          "type": "string",
+          "description": "Developer account name"
+        }
+      },
+      "steps": [
+        {
+          "action": "click",
+          "target": {
+            "role": "option",
+            "name": "{{inputs.account}}"
+          }
+        },
+        {
+          "action": "wait",
+          "condition": {
+            "kind": "url",
+            "value": "/developers/\\d+/"
+          }
+        },
+        {
+          "action": "extract",
+          "output": "overview",
+          "pattern": "Create app\\s+([\\s\\S]*?)\\s+Sort by"
+        },
+        {
+          "action": "extract",
+          "output": "apps",
+          "pattern": "Last 28 days\\s+Search\\s+(?![\\s\\S]*(?:acquisitions|first opens|active devices)\\s+(?:Device|Monthly|Product updates))([\\s\\S]+?)\\s+Product updates"
+        }
+      ],
+      "postcondition": {
+        "kind": "url",
+        "value": "/developers/\\d+/"
+      }
+    }
+  ]
+}

@@ -35,6 +35,19 @@ const MAX_FLOW_DEPTH = 5;
 const MIN_FLOW_EXTENSION = '0.3.0';
 /** First extension version that can check targets and extract values. */
 const MIN_READ_EXTENSION = '0.5.0';
+/** First version that fills inputs into addresses and target names. */
+const MIN_TEMPLATE_VERSION = '0.8.0';
+const ANY_INPUT_REF = /\{\{inputs\.([a-zA-Z][a-zA-Z0-9_]*)\}\}/g;
+/** Inputs used in an address or a target name, so needed before the page opens. */
+function templateInputs(flow: { startUrl: string; steps: z.infer<typeof FlowStep>[] }): string[] {
+  const texts = [
+    flow.startUrl,
+    ...flow.steps.flatMap((s) =>
+      s.action === 'navigate' ? [s.url] : 'target' in s && s.target !== undefined ? [s.target.name] : [],
+    ),
+  ];
+  return [...new Set(texts.flatMap((text) => [...text.matchAll(ANY_INPUT_REF)].map((m) => m[1]!)))];
+}
 const FlowStep = z.discriminatedUnion('action', [
   z.object({ action: z.literal('navigate'), url: z.string().url() }).strict(),
   z
@@ -152,6 +165,16 @@ export const SavedFlowSchema = z
         /* reported by URL schema above */
       }
     }
+    const templated = templateInputs(flow);
+    for (const key of templated)
+      if (!Object.hasOwn(flow.inputs, key))
+        ctx.addIssue({ code: 'custom', path: ['inputs'], message: `undeclared input ${key} is used in an address or target` });
+    if (templated.length > 0 && compareVersions(flow.minTabPilotVersion, MIN_TEMPLATE_VERSION) < 0)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minTabPilotVersion'],
+        message: `inputs in addresses or target names need ${MIN_TEMPLATE_VERSION} or later`,
+      });
     const outputs = new Set<string>();
     for (const [i, step] of flow.steps.entries()) {
       if (step.action !== 'extract') continue;
@@ -386,6 +409,25 @@ export function listFlows(): SavedFlow[] {
   refreshIndex(flows);
   return flows;
 }
+/** Save flows that belong together. All are checked before any is written. */
+export function installFlows(values: readonly unknown[], replace: boolean): string[] {
+  const flows = values.map((value) => SavedFlowSchema.parse(value));
+  const byName = new Map(flows.map((flow) => [flow.name, flow]));
+  for (const flow of flows) {
+    if (compareVersions(flow.minTabPilotVersion, CLI_VERSION) > 0)
+      throw new Error(`flow "${flow.name}" requires TabPilot ${flow.minTabPilotVersion} or later`);
+    resolveFlowCalls(flow, (name) => byName.get(name) ?? loadFlow(name));
+    const file = flowPath(flow.name);
+    const same = !fs.existsSync(file) || fs.readFileSync(file, 'utf8') === serializeFlow(flow);
+    if (!same && !replace)
+      throw new Error(`you have a different flow named "${flow.name}"; add --replace to overwrite it`);
+  }
+  ensurePrivateDir(getFlowsDir());
+  for (const flow of flows) atomicWrite(flowPath(flow.name), serializeFlow(flow));
+  refreshIndex();
+  return flows.map((flow) => flow.name);
+}
+const serializeFlow = (flow: SavedFlow): string => `${JSON.stringify(flow, null, 2)}\n`;
 export function saveFlow(
   source: string,
   fromDraft?: (draft: unknown) => SavedFlow,
@@ -436,6 +478,37 @@ function interpolate(value: string, inputs: Record<string, unknown>): string {
   return value.replace(/\{\{inputs\.([a-zA-Z][a-zA-Z0-9_]*)\}\}/g, (_m, key: string) =>
     String(inputs[key]),
   );
+}
+/** Put input values into addresses and target names. */
+export function fillTemplates(flow: SavedFlow, inputs: Record<string, unknown>): SavedFlow {
+  if (templateInputs(flow).length === 0) return flow;
+  const fill = (text: string, encode: boolean): string =>
+    text.replace(ANY_INPUT_REF, (_m, key: string) => {
+      const value = inputs[key];
+      if (value === undefined) throw new Error(`missing required input: ${key}`);
+      const plain = String(value);
+      if (!encode) return plain;
+      // "." and ".." would climb to another page even when encoded.
+      if (/^\.{0,2}$/.test(plain)) throw new Error(`input ${key} cannot be used in an address`);
+      return encodeURIComponent(plain);
+    });
+  const address = (url: string): string => {
+    const filled = fill(url, true);
+    if (originOf(filled) !== new URL(flow.origin).origin)
+      throw new Error('the address must stay on the flow origin');
+    return new URL(filled).href;
+  };
+  return {
+    ...flow,
+    startUrl: address(flow.startUrl),
+    steps: flow.steps.map((step) =>
+      step.action === 'navigate'
+        ? { ...step, url: address(step.url) }
+        : 'target' in step && step.target !== undefined
+          ? { ...step, target: { ...step.target, name: fill(step.target.name, false) } }
+          : step,
+    ),
+  };
 }
 export type FlowToolCall = (
   tool: ToolName,
@@ -506,7 +579,7 @@ class FlowRunError extends Error {
 }
 
 export async function executeSavedFlow(
-  flow: SavedFlow,
+  template: SavedFlow,
   inputs: Record<string, unknown>,
   call: FlowToolCall,
   options: {
@@ -517,6 +590,7 @@ export async function executeSavedFlow(
     onCheck?: (checks: StepCheck[], url: string) => void;
   },
 ): Promise<FlowResult> {
+  const flow = fillTemplates(template, inputs);
   const browserId = options.browserId ?? flow.browserId;
   let tabId: number | undefined;
   let mayWrite = false;
@@ -552,8 +626,8 @@ export async function executeSavedFlow(
       },
       timeoutMs + 5000,
     );
-    if (!result.ok) throw new Error('condition wait failed');
-    await currentOrigin();
+    const page = redactUrl(await currentOrigin());
+    if (!result.ok) throw new Error(`condition wait failed; the page is ${page}`);
   };
   const navigate = async (url: string): Promise<void> => {
     const r = await call('navigate', {
@@ -721,11 +795,12 @@ export async function executeSavedFlow(
           // eslint-disable-next-line no-await-in-loop
           await navigate(step.url);
         } else if (step.action === 'run') {
-          const child = options.flows?.get(step.flow);
-          if (child === undefined) throw new Error(`flow "${step.flow}" is not installed`);
+          const called = options.flows?.get(step.flow);
+          if (called === undefined) throw new Error(`flow "${step.flow}" is not installed`);
           const childValues = Object.fromEntries(
-            Object.keys(child.inputs).map((key) => [key, values[callerInput(step, key)]]),
+            Object.keys(called.inputs).map((key) => [key, values[callerInput(step, key)]]),
           );
+          const child = fillTemplates(called, childValues);
           // eslint-disable-next-line no-await-in-loop
           await runSteps(child, childValues, false, `${prefix}${child.name}.`);
         } else if (step.action === 'extract') {
@@ -954,7 +1029,9 @@ export async function runFlow(
     const parsed = loadFlow(name);
     if (compareVersions(parsed.minTabPilotVersion, CLI_VERSION) > 0)
       throw new Error(`flow requires TabPilot ${parsed.minTabPilotVersion} or later`);
-    const inputs = options.check === true ? {} : validateInputs(parsed, parseJson(inputJson, '--input'));
+    const given = parseJson(inputJson, '--input');
+    // A check types nothing, so it only needs the inputs that find the page.
+    const inputs = options.check === true ? (given as Record<string, unknown>) : validateInputs(parsed, given);
     const flows = resolveFlowCalls(parsed);
     client = new DaemonClient({
       agentName: options.agent ?? 'tabpilot-cli',
