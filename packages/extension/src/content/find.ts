@@ -468,7 +468,12 @@ function scoreCandidate(parsed: ParsedQuery, fields: Fields): number {
   const contentQuery = contentTokens.join(' ');
   if (fields.name === normalizedQuery && fields.name !== '') {
     score += EXACT_NAME_BONUS;
-  } else if (contentQuery !== '' && meaningfulName(fields.name) === contentQuery) {
+  } else if (
+    contentQuery !== '' &&
+    meaningfulName(fields.name) === contentQuery &&
+    // "search field" must not prefer a radio button that is called "Search".
+    (roles.size === 0 || roles.has(fields.role))
+  ) {
     score += MEANINGFUL_EXACT_BONUS;
   } else if (fields.name.startsWith(normalizedQuery)) {
     score += 30;
@@ -682,7 +687,8 @@ export function findElements(
     matches.push({
       ref: registry.assign(el),
       role: getRole(el) ?? '',
-      name: getAccessibleName(el),
+      // A clickable container is named after everything inside it.
+      name: truncate(getAccessibleName(el), MAX_TEXT_CHARS),
       text: truncate(normalize(el.textContent ?? ''), MAX_TEXT_CHARS),
       score,
       rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
@@ -735,7 +741,7 @@ export function findExactElements(
 ): FindMatch[] {
   const expectedRole = normalize(role);
   const expectedName = normalize(name);
-  const matches: FindMatch[] = [];
+  const found: Element[] = [];
   for (const el of collectElements(root)) {
     // Iframe nodes report coordinates in their own viewport. Until flow actions
     // support frame-relative CDP sessions, keep targets in the top document.
@@ -743,15 +749,29 @@ export function findExactElements(
     if (normalize(getRole(el) ?? '') !== expectedRole || normalize(getAccessibleName(el)) !== expectedName) {
       continue;
     }
+    found.push(el);
+  }
+  // Sites often keep a hidden copy for another screen size. It cannot be used,
+  // so it does not make a visible element ambiguous.
+  const visible = found.length > 1 ? found.filter(isRendered) : found;
+  return (visible.length > 0 ? visible : found).map((el) => {
     const rect = el.getBoundingClientRect();
-    matches.push({
+    return {
       ref: registry.assign(el),
       role: getRole(el) ?? '',
       name: getAccessibleName(el),
       text: truncate(normalize(el.textContent ?? ''), MAX_TEXT_CHARS),
       score: 1,
       rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-    });
-  }
-  return matches;
+    };
+  });
+}
+
+function isRendered(el: Element): boolean {
+  const rect = el.getBoundingClientRect();
+  return (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    (typeof el.checkVisibility !== 'function' || el.checkVisibility({ visibilityProperty: true }))
+  );
 }

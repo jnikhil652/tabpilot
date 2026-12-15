@@ -61,7 +61,9 @@ with others is saved as a move to its address.
 
 Saving needs a final check, because only you know what success looks like. Use
 `--check-text <text>`, `--check-url <pattern>`, or `--accept-check` for the URL
-the draft suggests. A URL alone does not prove that a form was accepted.
+the draft suggests. A URL is suggested only when the last action opened a
+different page and something looked at that page afterwards, such as `read_page`.
+A URL alone does not prove that a form was accepted.
 
 The draft reads the action journal in `~/.tabpilot/runs`. It holds the page
 address, the role and name of each target, and timings, with secret-looking
@@ -81,7 +83,8 @@ tabpilot flow fix invoice-search --step 2 --role button --name "Find invoice"
 ```
 
 A missing target is waited for up to five seconds, so a page that is still
-loading does not fail the run. `mayHaveWritten` is `false` when nothing was
+loading does not fail the run. A click also waits for its target to stop moving,
+and stops if something such as a cookie banner covers it. `mayHaveWritten` is `false` when nothing was
 clicked or typed before the failure.
 
 ## Definition

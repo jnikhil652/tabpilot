@@ -165,7 +165,8 @@ export const EventMessageSchema = z.object({
 /** One thing the user did by hand while recording. Values are never included. */
 export const RecordedActionPayloadSchema = z.object({
   recordingId: z.string().regex(/^rec_\d{8}_\d{6}$/),
-  tool: z.enum(['click', 'form_input', 'key', 'navigate']),
+  /** `recording_end` carries the page the task ended on. */
+  tool: z.enum(['click', 'form_input', 'key', 'navigate', 'recording_end']),
   url: z.string().optional(),
   target: JournalTargetSchema.optional(),
   args: z.object({ url: z.string().optional(), direction: z.literal('back').optional() }).strict(),

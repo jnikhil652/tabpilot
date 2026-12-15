@@ -2,8 +2,10 @@
 
 import { beforeEach, describe, expect, it } from 'vitest';
 
+import { getRefTarget } from '../src/content/dom-actions';
 import { extractPattern, extractTable, extractText } from '../src/content/extract';
-import { suggestTargets } from '../src/content/find';
+import { findElements, findExactElements, suggestTargets } from '../src/content/find';
+import { describeElement } from '../src/content/recorder';
 import { RefRegistry } from '../src/content/refs';
 
 beforeEach(() => {
@@ -45,5 +47,50 @@ describe('suggestTargets', () => {
     expect(suggest('Save')).toEqual([]);
     document.body.innerHTML = ['A1', 'B1', 'C1', 'D1'].map((n) => `<button>${n}</button>`).join('');
     expect(suggest('Save')).toEqual([]);
+  });
+});
+
+describe('names on real pages', () => {
+  const box = (el: Element, width: number): void => {
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width, height: width }) as DOMRect;
+  };
+  it('ignores a hidden copy but not a second visible one', () => {
+    document.body.innerHTML = '<button>Go</button><button>Go</button>';
+    const [a, b] = [...document.querySelectorAll('button')];
+    const count = (): number => findExactElements(document, 'button', 'Go', new RefRegistry()).length;
+    box(a!, 0); box(b!, 40);
+    expect(count()).toBe(1);
+    box(a!, 40);
+    expect(count()).toBe(2);
+  });
+  it('shortens the name of a clickable container', () => {
+    document.body.innerHTML = `<div tabindex="0">Search ${'word '.repeat(500)}</div>`;
+    const [match] = findElements(document, 'search', { registry: new RefRegistry() });
+    expect(match!.name.length).toBeLessThanOrEqual(203);
+    const target = describeElement($('div'));
+    expect(target.name.length).toBeLessThanOrEqual(160);
+    expect(target.unique).toBe(false);
+  });
+  it('prefers a field over a radio button with the exact name', () => {
+    document.body.innerHTML =
+      '<label><input type="radio">Search</label><input aria-label="Search with Duck">';
+    expect(findElements(document, 'search field', { registry: new RefRegistry() })[0]!.role).toBe('textbox');
+  });
+});
+
+describe('covered targets', () => {
+  it('reports what is on top, but not wrappers, children or labels', () => {
+    document.body.innerHTML =
+      '<div id="wrap"><button>Go <i>x</i></button></div><div id="cover" role="dialog" aria-label="Cookies"></div><label><input type="checkbox"><b>Yes</b></label>';
+    const registry = new RefRegistry();
+    const coverOf = (target: string, hit: string): string | undefined => {
+      document.elementFromPoint = () => $(hit);
+      return getRefTarget(registry.assign($(target)), registry).coveredBy;
+    };
+    expect(coverOf('button', '#cover')).toBe('dialog "Cookies"');
+    expect(coverOf('button', 'i')).toBeUndefined();
+    expect(coverOf('button', '#wrap')).toBeUndefined();
+    expect(coverOf('input', 'b')).toBeUndefined();
+    Reflect.deleteProperty(document, 'elementFromPoint');
   });
 });

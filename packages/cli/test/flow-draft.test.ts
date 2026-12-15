@@ -86,6 +86,15 @@ describe('flow drafts', () => {
     expect(new RegExp(url).test(`https://app.example/login?next=${PAGE}/7`)).toBe(false);
   });
 
+  it('suggests a URL check only when the last action led to that page', () => {
+    const save = act('click', {}, { target: el('button', 'Save') });
+    const check = (...after: JournalEntry[]) => buildDraft([open, save, ...after], meta).suggestedCheck;
+    expect(check()).toBeUndefined();
+    expect(check(act('read_page', {}))).toBeUndefined();
+    expect(check(act('read_page', {}, { url: `${PAGE}/7` }))?.value).toContain('/notes/');
+    expect(check(act('recording_end', {}, { url: `${PAGE}/done` }))?.value).toContain('/notes/done');
+  });
+
   it('waits for the new page after a click that opened one, ignoring ids', () => {
     const draft = buildDraft(
       [

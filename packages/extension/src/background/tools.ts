@@ -64,6 +64,9 @@ const NETWORK_IDLE_QUIET_MS = 500;
 const WAIT_POLL_MS = 200;
 /** How long a flow step waits for its target while the previous step's page loads. */
 const FLOW_TARGET_WAIT_MS = 5_000;
+const CLICK_SETTLE_MS = 50;
+/** Give up after about a second, for example on an element that never stops moving. */
+const CLICK_SETTLE_LOOKS = 20;
 
 const KEY_MODIFIERS = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
 
@@ -200,6 +203,7 @@ interface ResolvedTarget extends Point {
   role?: string;
   accessibleName?: string;
   isHighRisk: boolean;
+  coveredBy?: string;
 }
 
 export interface KeyStroke {
@@ -546,6 +550,7 @@ export class ToolDispatcher {
         sessionId: call.sessionId,
         agentName: call.agentName ?? 'unknown-agent',
       });
+      const journal = outcome.journal ?? (await this.#describe(asNumber(args['tabId']), undefined));
       return {
         type: 'tool_result',
         id: call.id,
@@ -553,7 +558,7 @@ export class ToolDispatcher {
         result: outcome.result,
         _meta: {
           untrusted: outcome.untrusted,
-          ...(outcome.journal === undefined ? {} : { journal: outcome.journal }),
+          ...(Object.keys(journal).length === 0 ? {} : { journal }),
           durationMs: Math.max(0, this.#now() - startedAt),
         },
       };
@@ -1051,8 +1056,9 @@ export class ToolDispatcher {
       return { result: { dragged: true }, untrusted: false };
     }
 
+    let targetRef = asString(args['ref']);
     let target = await this.#targetFrom(tabId, {
-      ref: asString(args['ref']),
+      ref: targetRef,
       point: { x: args['x'], y: args['y'] },
     });
 
@@ -1081,6 +1087,17 @@ export class ToolDispatcher {
         const ref = asString(match?.['ref']);
         if (ref === undefined) throw invalidArgs('flow target changed during high-risk approval');
         target = await this.#targetFrom(tabId, { ref });
+        targetRef = ref;
+      }
+    }
+    if (tool === 'click' && targetRef !== undefined) {
+      const approvedName = target.accessibleName;
+      target = await this.#settleTarget(tabId, targetRef, target);
+      if (target.isHighRisk && target.accessibleName !== approvedName) {
+        throw invalidArgs('the element changed before the click — read the page again');
+      }
+      if (target.coveredBy !== undefined && flowGuard !== undefined) {
+        throw invalidArgs(`flow target is covered by ${target.coveredBy}`);
       }
     }
 
@@ -1112,7 +1129,18 @@ export class ToolDispatcher {
       y: target.y,
       name: target.accessibleName,
     });
-    return { result: { clicked: true }, untrusted: false, journal };
+    return {
+      result: {
+        clicked: true,
+        ...(target.coveredBy === undefined
+          ? {}
+          : {
+              warning: `Another element was on top and probably got the click: ${wrapUntrustedContent(target.coveredBy)}`,
+            }),
+      },
+      untrusted: target.coveredBy !== undefined,
+      journal,
+    };
   }
 
   async #targetFrom(
@@ -1131,8 +1159,9 @@ export class ToolDispatcher {
   }
 
   /** Best effort: a missing description must never stop the action. */
-  async #describe(tabId: number, ref: string | undefined): Promise<JournalMeta> {
+  async #describe(tabId: number | undefined, ref: string | undefined): Promise<JournalMeta> {
     const meta: JournalMeta = {};
+    if (tabId === undefined) return meta;
     try {
       const url = (await this.#tab(tabId)).url;
       if (url !== undefined) meta.url = url;
@@ -1167,7 +1196,26 @@ export class ToolDispatcher {
         ? {}
         : { accessibleName: asString(response['accessibleName']) }),
       isHighRisk: response['isHighRisk'] === true,
+      ...(asString(response['coveredBy']) === undefined
+        ? {}
+        : { coveredBy: asString(response['coveredBy']) }),
     };
+  }
+
+  /**
+   * Pages shift while they load. Clicking where the element was a moment ago can
+   * hit something else, so wait until two looks agree.
+   */
+  async #settleTarget(tabId: number, ref: string, first: ResolvedTarget): Promise<ResolvedTarget> {
+    let last = first;
+    for (let look = 0; look < CLICK_SETTLE_LOOKS; look += 1) {
+      await this.#sleep(CLICK_SETTLE_MS);
+      const next = await this.#resolveRef(tabId, ref);
+      const still = Math.abs(next.x - last.x) < 1 && Math.abs(next.y - last.y) < 1;
+      last = next;
+      if (still && next.coveredBy === undefined) break;
+    }
+    return last;
   }
 
   async #mouse(

@@ -21,6 +21,8 @@ export interface RefTarget {
   role: string;
   accessibleName: string;
   isHighRisk: boolean;
+  /** Name of another element that would get the click instead. */
+  coveredBy?: string;
 }
 
 export interface FormInputResult {
@@ -51,6 +53,29 @@ function isPasswordField(el: Element): boolean {
  * Resolve a ref, scroll it to the middle of the viewport and return the CSS-pixel
  * centre plus role/name and the high-risk verdict for the confirmation gate.
  */
+/** What sits on top of `el` at this point, if a click there would miss `el`. */
+function coveringElement(el: Element, x: number, y: number): string | undefined {
+  const doc = el.ownerDocument;
+  if (typeof doc.elementFromPoint !== 'function') return undefined;
+  let hit = doc.elementFromPoint(x, y);
+  while (hit?.shadowRoot) {
+    const inner: Element | null = hit.shadowRoot.elementFromPoint(x, y);
+    if (inner === null || inner === hit) break;
+    hit = inner;
+  }
+  if (hit === null) return undefined;
+  // Inside the target, or around it: a wrapper or shadow host passes it on.
+  for (let at: Node | null = hit; at !== null; at = at.parentNode ?? (at as ShadowRoot).host ?? null)
+    if (at === el) return undefined;
+  for (let at: Node | null = el; at !== null; at = at.parentNode ?? (at as ShadowRoot).host ?? null)
+    if (at === hit) return undefined;
+  // Styled checkboxes are drawn by their label.
+  const label = hit.closest('label');
+  if (label !== null && label.control === el) return undefined;
+  const name = getAccessibleName(hit).slice(0, 80);
+  return `${getRole(hit) ?? hit.tagName.toLowerCase()}${name === '' ? '' : ` "${name}"`}`;
+}
+
 export function getRefTarget(ref: string, registry: RefRegistry = refRegistry): RefTarget {
   const el = requireElement(ref, registry);
 
@@ -65,9 +90,13 @@ export function getRefTarget(ref: string, registry: RefRegistry = refRegistry): 
 
   const rect = el.getBoundingClientRect();
   const accessibleName = getAccessibleName(el);
+  const x = rect.left + rect.width / 2;
+  const y = rect.top + rect.height / 2;
+  const coveredBy = coveringElement(el, x, y);
   return {
-    x: rect.left + rect.width / 2,
-    y: rect.top + rect.height / 2,
+    ...(coveredBy === undefined ? {} : { coveredBy }),
+    x,
+    y,
     width: rect.width,
     height: rect.height,
     role: getRole(el) ?? '',

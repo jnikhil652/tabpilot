@@ -157,9 +157,19 @@ export function buildDraft(
     problems.push('the session only opened a page; there is nothing to repeat');
   if (steps.length > 50) problems.push(`a flow can have 50 steps; this session has ${steps.length}`);
 
-  const last = entries.findLast((e) => e.ok && originOf(e.url) === origin && e.url !== undefined)?.url;
+  // A URL only proves something if the last action led to it. If the page did not
+  // change, or nobody looked afterwards, the check would pass without success.
+  const lastAction = actions.at(-1);
+  const after =
+    lastAction === undefined ? [] : entries.slice(entries.lastIndexOf(lastAction) + 1);
+  const last = after.findLast((e) => e.ok && originOf(e.url) === origin)?.url;
   let suggestedCheck: Condition | undefined;
-  if (last !== undefined && !last.includes('redacted')) {
+  if (
+    last !== undefined &&
+    !last.includes('redacted') &&
+    lastAction?.url !== undefined &&
+    pagePattern(last) !== pagePattern(lastAction.url)
+  ) {
     suggestedCheck = { kind: 'url', value: pagePattern(last) };
   }
   return {

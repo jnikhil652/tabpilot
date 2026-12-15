@@ -402,3 +402,9 @@ The daemon removes it before replying and writes one line per action to
 `~/.tabpilot/runs/<sessionId>.jsonl`. While the user records by hand, the
 extension sends the same data as `event` messages named `recorded_action`.
 Typed values are never part of either.
+
+## Click targeting
+
+A `click` with a `ref` waits (up to about a second) until the element stops moving
+and nothing covers it. If something still covers it, `click` goes ahead and adds a
+`warning`; a `flow_step` click is refused instead.

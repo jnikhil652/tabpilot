@@ -228,7 +228,11 @@ export const ClickInputSchema = z
   .superRefine((value, ctx) => {
     requireRefOrPoint(value, ctx, 'click');
   });
-export const ClickOutputSchema = z.object({ clicked: z.literal(true) });
+export const ClickOutputSchema = z.object({
+  clicked: z.literal(true),
+  /** Set when another element covered the target. */
+  warning: z.string().optional(),
+});
 
 export const HoverInputSchema = z
   .object({

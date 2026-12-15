@@ -22,15 +22,21 @@ const CLICKABLE =
   'a[href], button, summary, input, select, textarea, label, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"]';
 const CLICK_INPUTS = new Set(['button', 'submit', 'reset', 'image', 'checkbox', 'radio']);
 
+/** Same limit as a saved flow target. */
+const MAX_TARGET_NAME = 160;
+
 export function describeElement(el: Element, registry: RefRegistry = refRegistry): JournalTarget {
   const role = getRole(el) ?? '';
   const name = getAccessibleName(el);
   const href = el.tagName === 'A' ? (el as HTMLAnchorElement).href : '';
   return {
     role,
-    name,
+    // Longer names are the text of a whole container, which no flow can target.
+    name: name.length > MAX_TARGET_NAME ? `${name.slice(0, MAX_TARGET_NAME - 1)}…` : name,
     unique:
-      name !== '' && findExactElements(el.ownerDocument, role, name, registry).length === 1,
+      name !== '' &&
+      name.length <= MAX_TARGET_NAME &&
+      findExactElements(el.ownerDocument, role, name, registry).length === 1,
     ...(/^https?:/.test(href) ? { href } : {}),
   };
 }

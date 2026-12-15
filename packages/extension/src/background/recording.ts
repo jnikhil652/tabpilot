@@ -32,6 +32,7 @@ interface ChromeLike {
     };
   };
   tabs?: {
+    get?(tabId: number): Promise<{ url?: string }>;
     sendMessage?(tabId: number, message: unknown): Promise<unknown>;
     onRemoved?: Listenable<[number]>;
   };
@@ -108,6 +109,13 @@ export class RecordingManager {
     const ended = this.#state;
     if (ended === undefined) return undefined;
     await this.#tell('record_stop');
+    try {
+      const url = (await this.#chrome.tabs?.get?.(ended.tabId))?.url;
+      if (url !== undefined)
+        this.#emit({ recordingId: ended.id, tool: 'recording_end', url, args: {} });
+    } catch {
+      // The tab was closed.
+    }
     this.#state = undefined;
     await this.#save();
     return ended;

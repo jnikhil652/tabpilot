@@ -115,6 +115,18 @@ describe('flow check and fix', () => {
     expect(steps.map((s) => `${s.action} ${s.name}`)).toEqual(['click Save', 'check Save']);
   });
 
+  it('says what covered the button, and that nothing was clicked', async () => {
+    const { call } = browser(() => ({
+      ok: false,
+      error: { message: 'invalid arguments — flow target is covered by dialog "Cookies"' },
+    }));
+    const run = executeSavedFlow(make([{ action: 'click', target: button('Save') }]), {}, call, { browserId: 'b' });
+    await expect(run).rejects.toMatchObject({
+      mayHaveWritten: false,
+      message: 'exact click failed: flow target is covered by dialog "Cookies"',
+    });
+  });
+
   it('still reports an earlier write when a later target is missing', async () => {
     const { call } = browser((a) => (a.action === 'fill' ? did('fill') : missing));
     const run = executeSavedFlow(make([fill, { action: 'click', target: button('Save') }]), { title: 'x' }, call, { browserId: 'b' });

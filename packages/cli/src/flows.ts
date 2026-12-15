@@ -751,7 +751,12 @@ export async function executeSavedFlow(
             const missing = /flow target must match exactly once; found (\d+)$/.exec(
               performed.error?.message ?? '',
             );
-            if (missing === null) throw new Error(what);
+            if (missing === null) {
+              const covered = / (flow target is covered by .+)$/.exec(performed.error?.message ?? '');
+              if (covered === null) throw new Error(what);
+              mayWrite = wroteBefore; // Refused before the click.
+              throw new Error(`${what}: ${covered[1]}`);
+            }
             mayWrite = wroteBefore;
             let suggestions: FlowSuggestion[] = [];
             try {
