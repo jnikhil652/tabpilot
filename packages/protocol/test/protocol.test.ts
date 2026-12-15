@@ -820,6 +820,25 @@ describe('safety', () => {
       text: '[redacted]',
     });
 
+    const batchArgs = {
+      steps: [
+        { tool: 'type', args: { ref: 'ref_1', text: 'hunter2' } },
+        { tool: 'form_input', args: { ref: 'ref_2', value: 'hunter2' } },
+        { tool: 'eval_js', args: { expression: 'hunter2' } },
+        { tool: 'click', args: { ref: 'ref_3' } },
+        'hunter2',
+        { tool: 'type', args: 'hunter2' },
+        { tool: 'type', text: 'hunter2' },
+        { name: 'type', args: { text: 'hunter2' } },
+        { tool: 'typo', args: { text: 'hunter2' } },
+      ],
+      calls: [{ tool: 'type', args: { text: 'hunter2' } }],
+    };
+    const redactedBatch = redactSensitiveArgs('batch', batchArgs);
+    expect(JSON.stringify(redactedBatch)).not.toContain('hunter2');
+    expect(JSON.stringify(redactedBatch)).toContain('ref_3');
+    expect(JSON.stringify(redactSensitiveArgs('batch', { steps: 'hunter2' }))).not.toContain('hunter2');
+
     expect(redactSensitiveArgs('form_input', { ref: 'ref_1', value: 'secret' })).toEqual({
       ref: 'ref_1',
       value: '[redacted]',

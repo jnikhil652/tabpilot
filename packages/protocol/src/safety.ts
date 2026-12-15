@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { TOOL_NAMES } from './tools.js';
+
 /**
  * Safety rules shared by the daemon (policy decisions) and the extension
  * (defence in depth). See `docs/PLAN.md` §6 and `docs/PROTOCOL.md` §8–§9.
@@ -212,6 +214,40 @@ function redactDeep(value: unknown): unknown {
   return value;
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * Each batch step is a tool call of its own and needs that tool's rules. Calls
+ * are logged even when malformed, so anything unrecognised is hidden.
+ */
+function redactBatchArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const { steps, stopOnError, ...rest } = args;
+  return {
+    ...(steps === undefined
+      ? {}
+      : {
+          steps: Array.isArray(steps)
+            ? steps.map((step: unknown) => {
+                const tool = isPlainObject(step) ? step['tool'] : undefined;
+                if (!isPlainObject(step) || !(TOOL_NAMES as readonly unknown[]).includes(tool)) {
+                  return REDACTED;
+                }
+                const stepArgs = step['args'];
+                return {
+                  tool,
+                  args: isPlainObject(stepArgs)
+                    ? redactSensitiveArgs(String(tool), stepArgs)
+                    : REDACTED,
+                };
+              })
+            : REDACTED,
+        }),
+    ...(typeof stopOnError === 'boolean' ? { stopOnError } : {}),
+    ...(Object.keys(rest).length === 0 ? {} : { other: REDACTED }),
+  };
+}
+
 /**
  * Produce an audit-safe copy of a tool's args: typed text, form values and JS
  * expressions are removed, and any password/token-ish key is redacted at any
@@ -248,6 +284,8 @@ export function redactSensitiveArgs(
       }
       break;
     }
+    case 'batch':
+      return redactBatchArgs(copy);
     default:
       break;
   }
