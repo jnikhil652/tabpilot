@@ -25,6 +25,8 @@ const INPUT_REF = /^\{\{inputs\.([a-zA-Z][a-zA-Z0-9_]*)\}\}$/;
 /** How long `skipIf` may take to appear before the steps run as normal. */
 const DEFAULT_SKIP_TIMEOUT_MS = 3000;
 const MAX_FLOW_DEPTH = 5;
+/** First extension version with `flow_step`. Raise only when flows need a newer one. */
+const MIN_FLOW_EXTENSION = '0.3.0';
 const FlowStep = z.discriminatedUnion('action', [
   z.object({ action: z.literal('navigate'), url: z.string().url() }).strict(),
   z
@@ -511,10 +513,10 @@ export async function executeSavedFlow(
       !browsers.ok ||
       profile === undefined ||
       typeof profile['extVersion'] !== 'string' ||
-      compareVersions(profile['extVersion'], CLI_VERSION) < 0
+      compareVersions(profile['extVersion'], MIN_FLOW_EXTENSION) < 0
     ) {
       throw new Error(
-        `required browser profile ${browserId} is not connected with a TabPilot ${CLI_VERSION} extension`,
+        `required browser profile ${browserId} is not connected with TabPilot extension ${MIN_FLOW_EXTENSION} or later`,
       );
     }
     const context = await call('tabs_context', {});
