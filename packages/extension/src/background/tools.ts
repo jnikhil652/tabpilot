@@ -16,6 +16,7 @@
  * agent can drive a background tab without stealing focus.
  */
 
+import { diffLines } from './page-diff';
 import {
   BatchInputSchema,
   checkEvalJsSafety,
@@ -71,6 +72,7 @@ const WAIT_POLL_MS = 200;
 const FLOW_TARGET_WAIT_MS = 5_000;
 /** Replay screenshots are taken after these; changes get one before. */
 const SHOT_AFTER: ReadonlySet<ToolName> = new Set<ToolName>(['navigate', 'wait_for', 'read_page']);
+const MAX_LAST_READS = 30;
 const HANDOFF_POLL_MS = 1_000;
 const CLICK_SETTLE_MS = 50;
 /** Give up after about a second, for example on an element that never stops moving. */
@@ -483,6 +485,8 @@ export class ToolDispatcher {
   readonly #fileChooserTimeoutMs: number;
   readonly #recording = new Set<number>();
   readonly #gifLog = new GifActionLog();
+  /** Last page each session read in a tab. Lost with the service worker: then a full read follows. */
+  readonly #lastReads = new Map<string, { page: string; options: string; tree: string }>();
   /** Tabs the user is working in. */
   readonly #handoffTabs = new Set<number>();
   #killSwitch = false;
@@ -615,6 +619,27 @@ export class ToolDispatcher {
       : { ...outcome, journal: { ...outcome.journal, shot } };
   }
 
+  /** Undefined when the agent should get the whole page. */
+  #changesSinceLastRead(
+    context: ToolContext,
+    tabId: number,
+    args: Record<string, unknown>,
+    tree: string,
+    tab: { url?: string | undefined },
+  ): string | undefined {
+    const key = `${context.sessionId}:${tabId}`;
+    const options = JSON.stringify([args['ref'], args['interactiveOnly'], args['depth'], args['maxChars']]);
+    const page = (tab.url ?? '').split('#')[0]!;
+    const last = this.#lastReads.get(key);
+    this.#lastReads.delete(key);
+    this.#lastReads.set(key, { page, options, tree });
+    if (this.#lastReads.size > MAX_LAST_READS)
+      this.#lastReads.delete(this.#lastReads.keys().next().value!);
+    if (args['since'] !== 'last' || last?.page !== page || last.options !== options) return undefined;
+    const changes = diffLines(last.tree, tree);
+    return changes !== undefined && changes.length < tree.length ? changes : undefined;
+  }
+
   /** Best effort, and never on a page with a password field. */
   async #replayShot(tabId: number): Promise<string | undefined> {
     try {
@@ -699,10 +724,15 @@ export class ToolDispatcher {
         const tabId = await this.#openTab(args, context);
         await this.#gateOrigin(context, tabId, 'read_page');
         const response = await this.#content(tabId, 'read_page', args);
-        const tree = wrapUntrustedContent(String(response['tree'] ?? ''));
+        const full = String(response['tree'] ?? '');
+        const changes = this.#changesSinceLastRead(context, tabId, args, full, await this.#tab(tabId));
         return {
           result: {
-            tree,
+            ...(changes === undefined ? {} : { diff: true }),
+            tree:
+              changes === ''
+                ? '(nothing changed since the last read)'
+                : wrapUntrustedContent(changes ?? full),
             truncated: response['truncated'] === true,
             refCount: asNumber(response['refCount']) ?? 0,
           },
@@ -1708,7 +1738,7 @@ export class ToolDispatcher {
           const textSeen =
             condition.text === undefined ||
             (await this.#content(tabId, 'has_text', { text: condition.text }))['found'] === true;
-          const urlSeen = condition.url === undefined || new RegExp(condition.url, 'i').test(now);
+          const urlSeen = condition.url === undefined || matchesUrl(condition.url, now);
           if (textSeen && urlSeen && waiting) {
             resumedBy = 'condition';
             await this.#approvals.resolveApproval(approvalId, 'allow_once');
@@ -1720,7 +1750,6 @@ export class ToolDispatcher {
       }
     };
     try {
-      if (condition.url !== undefined) new RegExp(condition.url, 'i');
       const done = this.#approvals.requestHandoff(
         {
           sessionId: context.sessionId,

@@ -11,7 +11,8 @@ const escapeHtml = (value: string): string =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
   );
 
-function describe(entry: JournalEntry): string {
+/** One action in words. */
+export function describeEntry(entry: JournalEntry): string {
   const { tool, args, target } = entry;
   const on = target === undefined ? '' : `${target.role || 'element'} “${target.name}”`;
   if (tool === 'navigate') return `Open ${String(args['url'] ?? args['direction'] ?? 'page')}`;
@@ -42,7 +43,7 @@ export function renderReplay(entries: readonly JournalEntry[], runsDir: string):
         file !== undefined && fs.existsSync(file)
           ? `<img alt="Page at step ${index + 1}" src="data:image/jpeg;base64,${fs.readFileSync(file).toString('base64')}">`
           : '';
-      return `<li${entry.ok ? '' : ' class="failed"'}><div class="row"><span class="time">${time}</span><div><p>${escapeHtml(describe(entry))}${entry.ok ? '' : ` <strong>Failed: ${escapeHtml(entry.error ?? 'error')}</strong>`}</p>${entry.url === undefined || entry.url === entries[index - 1]?.url ? '' : `<p class="url">${escapeHtml(entry.url)}</p>`}</div></div>${image}</li>`;
+      return `<li${entry.ok ? '' : ' class="failed"'}><div class="row"><span class="time">${time}</span><div><p>${escapeHtml(describeEntry(entry))}${entry.ok ? '' : ` <strong>Failed: ${escapeHtml(entry.error ?? 'error')}</strong>`}</p>${entry.url === undefined || entry.url === entries[index - 1]?.url ? '' : `<p class="url">${escapeHtml(entry.url)}</p>`}</div></div>${image}</li>`;
     })
     .join('\n');
   return `<!doctype html>

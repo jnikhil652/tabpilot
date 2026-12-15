@@ -21,6 +21,8 @@ export const HelloMessageSchema = z.object({
   readOnly: z.boolean().optional(),
   /** Save screenshots of this session for `tabpilot replay`. */
   replay: z.boolean().optional(),
+  /** Set when a CLI command reads the results itself, such as `flow login`. */
+  via: z.string().max(80).optional(),
   pid: z.number().int().nonnegative().optional(),
 });
 

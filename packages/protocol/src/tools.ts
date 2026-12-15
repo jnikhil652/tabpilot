@@ -124,6 +124,8 @@ export const TabsCreateInputSchema = z.object({
   url: z.string().optional(),
 });
 export const TabsCreateOutputSchema = z.object({
+  /** On `navigate`: saved notes exist for this site. */
+  siteNotes: z.string().optional(),
   tabId: z.number().int().nonnegative(),
   url: z.string(),
   title: z.string(),
@@ -311,8 +313,12 @@ export const ReadPageInputSchema = z.object({
   interactiveOnly: z.boolean().optional(),
   depth: z.number().int().nonnegative().optional(),
   maxChars: z.number().int().positive().optional(),
+  /** Return only what changed since the last read with the same options. */
+  since: z.literal('last').optional(),
 });
 export const ReadPageOutputSchema = z.object({
+  /** With `diff`, only changed lines marked `+` and `-`. */
+  diff: z.literal(true).optional(),
   tree: z.string(),
   truncated: z.boolean(),
   handle: z.string().optional(),

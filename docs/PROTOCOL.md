@@ -419,3 +419,10 @@ are `POLICY_DENIED`; calls to a tab the user is working in are `HANDOFF_ACTIVE`.
 A client sets `readOnly` or `replay` in `hello`, and neither can be unset for that
 session. With `replay`, the extension adds a JPEG to `_meta.journal.shot`, which
 the daemon stores and removes from the reply.
+
+## Reads, notes and usage
+
+`read_page` takes `since: "last"` and then may return `diff: true` with changed lines
+only. `navigate` may return `siteNotes`, which names a command and never holds the notes.
+A client that reads results itself sets `via` in `hello` (such as `flow login`), and the
+journal keeps it so `tabpilot usage` can leave those results out.

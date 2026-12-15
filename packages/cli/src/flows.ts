@@ -235,11 +235,11 @@ function parseJson(text: string, label: string): unknown {
   }
 }
 /** The caller's input name that feeds one input of a called flow. */
-function callerInput(step: RunStep, childKey: string): string {
+export function callerInput(step: RunStep, childKey: string): string {
   const ref = step.inputs !== undefined && Object.hasOwn(step.inputs, childKey) ? step.inputs[childKey] : undefined;
   return ref === undefined ? childKey : INPUT_REF.exec(ref)![1]!;
 }
-function loadFlow(name: string): SavedFlow {
+export function loadFlow(name: string): SavedFlow {
   const file = flowPath(name);
   if (!fs.existsSync(file)) throw new Error(`flow "${name}" is not installed`);
   const parsed = SavedFlowSchema.safeParse(parseJson(fs.readFileSync(file, 'utf8'), name));
@@ -958,6 +958,7 @@ export async function runFlow(
     const flows = resolveFlowCalls(parsed);
     client = new DaemonClient({
       agentName: options.agent ?? 'tabpilot-cli',
+      via: `flow ${name}`,
       ...(options.session ? { sessionName: options.session } : {}),
     });
     await client.connect();

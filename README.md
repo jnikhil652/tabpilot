@@ -153,6 +153,16 @@ definition format.
 
 See [trust and control](docs/phases/phase-6-trust.md).
 
+## For developers
+
+- **Bug report:** `tabpilot report` saves steps, console errors, failed requests and a screenshot, with secrets removed from the text.
+- **Changes only:** `read_page --since last` returns what changed, not the whole page.
+- **Playwright export:** turn a saved flow into a test.
+- **Site notes** and a **token estimate** per session and tool.
+- **Verify skill:** an agent checks its own web change and records a GIF.
+
+See [developer tools](docs/phases/phase-7-dev-tools.md).
+
 ## Tools
 
 CLI subcommands are the primary tool names. MCP uses the same names when it is enabled. Call `tabs_context` first. Page-authored text comes back inside `<untrusted-page-content>` with `_meta.untrusted: true`. Screenshots and other bulky results return a handle; `fetch_handle` (or `tabpilot fetch <handle>`) reads the bytes from the daemon. Handles are session-scoped and expire after 10 minutes.

@@ -325,3 +325,26 @@ export function redactSensitiveArgs(
 
   return copy;
 }
+
+/** Page content without the markers, for files a person reads. */
+export function stripUntrustedMarkers(text: string): string {
+  return text.replaceAll(UNTRUSTED_CONTENT_OPEN, '').replaceAll(UNTRUSTED_CONTENT_CLOSE, '');
+}
+
+/**
+ * Remove secrets from free text such as console messages. Errs on the side of
+ * hiding too much: a lost hash costs less than a leaked key.
+ */
+export function redactText(text: string): string {
+  return text
+    .replace(/https?:\/\/[^\s"'<>`)]+/gi, (url) => redactUrl(url))
+    .replace(/\beyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?/g, REDACTED)
+    .replace(/\b(bearer|basic)\s+[\w.~+/=-]{6,}/gi, `$1 ${REDACTED}`)
+    .replace(/\b(?:set-)?cookie\s*:\s*[^\r\n]+/gi, `cookie: ${REDACTED}`)
+    .replace(/\b(?:sk|pk|rk|whsec|ghp|gho|ghs|ghu|github_pat|glpat|xox[a-z]|AKIA|AIza|rzp)[-_]?[\w-]{12,}/g, REDACTED)
+    .replace(
+      /(["']?[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[-_]?key|authorization|credential|session[-_]?id|otp|cvv)[\w-]*["']?\s*[:=]\s*)(?!\[redacted\])("[^"]*"|'[^']*'|[^\s,;&}\]]+)/gi,
+      `$1${REDACTED}`,
+    )
+    .replace(/\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{40,}\b/g, REDACTED);
+}

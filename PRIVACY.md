@@ -40,6 +40,9 @@ The TabPilot developer does not receive, sell or share your data.
   on. They can show text typed into pages. Pages with a password field are
   skipped. They are deleted with the journal.
 - Your site rules, in `~/.tabpilot/rules.json`.
+- Site notes that you or your agent save, in `~/.tabpilot/sites`, until you remove them.
+- Bug reports, only when asked, in the folder you choose. Secrets are removed from the
+  text by pattern; the screenshot is not changed.
 - Flows you save, in `~/.tabpilot/flows`.
 - Files you export, such as recordings, in your downloads folder.
 

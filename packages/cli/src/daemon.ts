@@ -44,6 +44,7 @@ import {
 
 import { AuditLogger, type AuditStatus } from './audit.js';
 import { Journal } from './journal.js';
+import { countNotes, siteKey } from './notes.js';
 import { getRulesPath, readRules } from './rules.js';
 import {
   daemonSocketError,
@@ -117,6 +118,8 @@ function handoffTimeout(args: Record<string, unknown>): number {
 
 interface Peer {
   id: string;
+  /** The CLI command behind this connection, if it reads the results itself. */
+  via?: string;
   socket: net.Socket;
   decoder: NdjsonDecoder;
   role?: 'host' | 'client';
@@ -596,6 +599,9 @@ export class TabPilotDaemon {
       session.replay = true;
     }
     peer.role = 'client';
+    if (hello.via !== undefined) {
+      peer.via = hello.via;
+    }
     peer.sessionId = session.sessionId;
     this.clients.set(session.sessionId, peer);
 
@@ -1468,6 +1474,7 @@ export class TabPilotDaemon {
 
     if (payload.ok) {
       this.rememberCreatedTab(record, payload.result);
+      this.mentionNotes(record, payload);
     }
 
     const status = this.statusOf(payload);
@@ -1489,12 +1496,29 @@ export class TabPilotDaemon {
     this.sendResult(record.peer, record.id, record.sessionId, payload);
   }
 
+  /** Say that notes exist. Their text stays out, because a page may have shaped it. */
+  private mentionNotes(record: CallRecord, payload: ToolResultPayload): void {
+    if (record.tool !== 'navigate' || !isRecord(payload.result)) return;
+    const url = payload.result['url'];
+    if (typeof url !== 'string' || !/^https?:/i.test(url)) return;
+    const count = countNotes(url);
+    if (count > 0)
+      payload.result = {
+        ...payload.result,
+        siteNotes: `${count} saved: tabpilot notes show ${siteKey(url)}`,
+      };
+  }
+
   private writeJournal(record: CallRecord, payload: ToolResultPayload): void {
     const sessionName = this.sessions.getSession(record.sessionId)?.sessionName;
     const base = {
       sessionId: record.sessionId,
       ...(sessionName === undefined ? {} : { sessionName }),
       agent: record.agent,
+      ...(record.peer.via === undefined ? {} : { via: record.peer.via }),
+      ...(isRecord(payload.result) && typeof payload.result['dataBase64'] === 'string'
+        ? { image: true as const }
+        : {}),
       durationMs: Date.now() - record.startedAt,
       resultBytes: Buffer.byteLength(JSON.stringify(payload.result ?? payload.error ?? null)),
     };

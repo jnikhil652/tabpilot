@@ -153,6 +153,7 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
       'interactive-only': flag('interactiveOnly', 'boolean'),
       depth: flag('depth', 'number'),
       'max-chars': flag('maxChars', 'number'),
+      since: flag('since', 'string'),
       ...tabId,
     },
   },

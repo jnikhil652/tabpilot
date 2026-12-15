@@ -35,6 +35,10 @@ const JournalEntrySchema = z.object({
   error: z.string().optional(),
   /** File name inside `runs/<sessionId>/`. */
   shot: z.string().optional(),
+  /** The result was an image. */
+  image: z.literal(true).optional(),
+  /** A CLI command read the result, not the agent. */
+  via: z.string().optional(),
 });
 export type JournalEntry = z.infer<typeof JournalEntrySchema>;
 
@@ -107,7 +111,7 @@ export class Journal {
   }
 }
 
-function readRun(file: string): JournalEntry[] {
+export function readRun(file: string): JournalEntry[] {
   return fs
     .readFileSync(file, 'utf8')
     .split('\n')

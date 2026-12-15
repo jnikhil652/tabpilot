@@ -32,9 +32,11 @@ import { buildDraft, finishDraft, isDraft } from './flow-draft.js';
 import { readSessionRun } from './journal.js';
 import { runMcpServer } from './mcp.js';
 import { getRunsDir } from './paths.js';
+import { notesCommand, reportCommand, usageCommand } from './extra-commands.js';
+import { exportPlaywright } from './playwright-export.js';
 import { deleteRun, renderReplay } from './replay.js';
 import { getRulesPath, readRules } from './rules.js';
-import { bindFlow, fixFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
+import { bindFlow, fixFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow, loadFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
 
 export * from './paths.js';
@@ -62,6 +64,9 @@ Usage:
   tabpilot uninstall [options]  remove the integration (keeps the binary)
   tabpilot fetch <handle>       fetch a large result stored by the daemon
   tabpilot flow list            list installed saved flows
+  tabpilot report --session <name>   save a bug report: steps, errors, failed requests, screenshot
+  tabpilot usage [session]      estimate the tokens TabPilot sent to agents
+  tabpilot notes list|show|add|remove <site>   short notes about a site
   tabpilot replay <session>     make a local page of what a session did; --delete removes it
   tabpilot rules                check and show your site rules (~/.tabpilot/rules.json)
   tabpilot flow draft <name> --session <name>   draft a flow from what a session did
@@ -270,6 +275,25 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     case 'fetch': {
       return runToolCli('fetch_handle', rest);
     }
+    case 'report':
+    case 'usage':
+    case 'notes': {
+      try {
+        const value =
+          command === 'report'
+            ? await reportCommand(rest)
+            : command === 'usage'
+              ? usageCommand(rest)
+              : notesCommand(rest);
+        process.stdout.write(`${JSON.stringify({ ok: true, ...value }, null, 2)}\n`);
+        return 0;
+      } catch (cause) {
+        process.stderr.write(
+          `${JSON.stringify({ ok: false, error: cause instanceof Error ? cause.message : String(cause) })}\n`,
+        );
+        return 1;
+      }
+    }
     case 'replay': {
       const [session, ...flags] = rest;
       try {
@@ -317,7 +341,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const args = rest.slice(1);
       if (subcommand === 'help' || subcommand === undefined || wantsHelp(args)) {
         process.stdout.write(
-          'Usage: tabpilot flow list | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | check <name> [--session <name>] [--browser <alias|browserId>] | fix <name> --step <n> --role <role> --name <name> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
+          'Usage: tabpilot flow list | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | check <name> [--session <name>] [--browser <alias|browserId>] | fix <name> --step <n> --role <role> --name <name> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | export <name> --playwright [--out <file>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
         );
         return 0;
       }
@@ -379,6 +403,23 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           process.stdout.write(
             `${JSON.stringify({ ok: true, file, problems: draft.problems, suggestedCheck: draft.suggestedCheck, steps: (draft.flow['steps'] as unknown[]).length, inputs: Object.keys(draft.flow['inputs'] as object) }, null, 2)}\n`,
           );
+          return 0;
+        }
+        if (subcommand === 'export') {
+          const [name, format, flag, out] = args;
+          if (
+            name === undefined ||
+            format !== '--playwright' ||
+            (args.length !== 2 && (flag !== '--out' || out === undefined || args.length !== 4)) ||
+            !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)
+          )
+            throw new Error('usage: tabpilot flow export <name> --playwright [--out <file>]');
+          const code = exportPlaywright(loadFlow(name));
+          if (out === undefined) process.stdout.write(code);
+          else {
+            fs.writeFileSync(path.resolve(out), code, { flag: 'wx' });
+            process.stdout.write(`${JSON.stringify({ ok: true, file: path.resolve(out) })}\n`);
+          }
           return 0;
         }
         if (subcommand === 'bind') {
