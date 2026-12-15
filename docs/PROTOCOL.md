@@ -304,7 +304,7 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `list_browsers` | `{}` | `{ browsers: [{ browserId, browserAlias? , browser, profile, focused, extVersion, versionWarning? }] }` — `versionWarning` says which side to update when the extension and the CLI differ |
 | `select_browser` | `{ browserId? , browserAlias? }` (one required) | `{ browserId, browserAlias? }` |
 | `switch_browser` | `{ browserId? , browserAlias? , timeoutMs? }` (all optional; default timeout 60s, max 300s) | `{ browserId, browserAlias? , waitedMs? }` — pins immediately when the profile is already connected. Otherwise the daemon waits, emits a `browser_wait` event, and returns after the match connects. No id or alias waits for a profile that was not connected when the call started. |
-| `dialog` | `{ action: "read"\|"accept"\|"dismiss", promptText? }` | `{ open, type? , message? }` — CDP `Page.handleJavaScriptDialog` |
+| `dialog` | `{ action: "read"\|"accept"\|"dismiss", promptText? }` | `{ open, type? , message? }` — CDP `Page.handleJavaScriptDialog`. When `click`, `type`, `key`, `form_input`, `eval_js` or `flow_step` opens a dialog, it returns at once with `dialog: { type, message }` and `nextStep`; other tools fail with `DIALOG_OPEN` |
 
 `tabs_adopt` selectors are mutually exclusive. `tabId` adopts that tab. `active: true` adopts the focused tab of the last-focused **normal** window on the selected browser profile (popup and devtools windows are skipped). `url` is a case-insensitive substring of the tab URL; `title`, when present, is a second case-insensitive substring and is only valid together with `url`. URL matching skips tabs already in any TabPilot group, plus `chrome://`, `chrome-extension://`, and Chrome Web Store pages (`chromewebstore.google.com`, `chrome.google.com/webstore`). No remaining match is `INVALID_ARGS` with a hint to pass `tabId` or `active: true`. More than one match does not adopt and does not ask for approval; the agent calls `tabs_adopt` again with one `tabId`. Titles and URLs in `candidates` are page data. A single match still waits for the side-panel adopt approval.
 
@@ -369,7 +369,7 @@ Success returns the stored JSON result (still wrapped per §9) or `{ mimeType, b
 | `APPROVAL_TIMEOUT` | No `approval_response` within 120s. | `approval timed out — approve the site in the side panel and retry` |
 | `HIGH_RISK_DENIED` | User denied a high-risk click or a tab adopt. | `high-risk action denied — the user rejected the confirmation` |
 | `NO_BROWSER_CONNECTED` | No host is connected, the session has not selected one, or a pinned profile disconnected. Also a `switch_browser` timeout: the message then lists the profiles connected at that moment. | `no browser connected — open Chrome with the TabPilot extension` |
-| `DIALOG_OPEN` | A JavaScript dialog is blocking the tab. | `a JavaScript dialog is open — call dialog to accept or dismiss it` |
+| `DIALOG_OPEN` | A JavaScript dialog is blocking the tab. | `the page shows a confirm dialog and waits for an answer` |
 | `CDP_ERROR` | `chrome.debugger` / CDP failed. `message` includes the CDP error string. | `debugger error — detach and retry, or reload the tab` |
 | `INVALID_ARGS` | Schema failure, bad ref, path outside allowed dirs, refused `eval_js`, unknown handle or tool name. | `invalid arguments — check the tool schema and retry` |
 | `DAEMON_UNREACHABLE` | The daemon socket is missing, refuses the connection, or fails for another reason. | `no daemon listening on <path> — start it with "tabpilot daemon" and retry` |

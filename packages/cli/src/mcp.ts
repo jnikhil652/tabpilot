@@ -26,6 +26,8 @@ import {
   wrapUntrustedContent,
 } from '@tabpilot/protocol';
 
+import { z } from 'zod';
+
 import { DaemonClient, type DaemonClientOptions } from './client.js';
 
 /** The MCP content blocks TabPilot emits. A subset of the SDK's union. */
@@ -49,7 +51,7 @@ export interface FormattedMcpResult {
 }
 
 export const MCP_SERVER_NAME = 'tabpilot';
-export const MCP_SERVER_VERSION = '0.8.0';
+export const MCP_SERVER_VERSION = '0.8.1';
 
 const UNTRUSTED_OPEN = '<untrusted-page-content>';
 
@@ -142,6 +144,17 @@ function wrapPageContent(tool: ToolName, result: unknown): unknown {
   }
 
   return copy;
+}
+
+/**
+ * The SDK shows clients an empty schema when an object carries extra checks, so
+ * they could not see that `click` takes a ref. Hand it the plain object; the
+ * daemon still runs the full checks. `flow_step` belongs to saved flows only.
+ */
+export function mcpInputSchema(tool: ToolName): z.AnyZodObject | undefined {
+  let schema: z.ZodTypeAny = TOOL_INPUT_SCHEMAS[tool];
+  while (schema instanceof z.ZodEffects) schema = schema.innerType() as z.ZodTypeAny;
+  return schema instanceof z.ZodObject ? schema : undefined;
 }
 
 function textResult(text: string, untrusted: boolean): FormattedMcpResult {
@@ -342,11 +355,13 @@ export async function runMcpServer(options: RunMcpServerOptions = {}): Promise<M
   };
 
   for (const tool of TOOL_NAMES) {
+    const inputSchema = mcpInputSchema(tool);
+    if (inputSchema === undefined) continue;
     server.registerTool(
       tool,
       {
         description: TOOL_DESCRIPTIONS[tool],
-        inputSchema: TOOL_INPUT_SCHEMAS[tool],
+        inputSchema,
       },
       async (args: unknown): Promise<CallToolResult> => {
         const current = await clientForCall();

@@ -182,13 +182,13 @@ Call `wait_for` with one of `text`, `selector`, `ref`, `url`, or `networkIdle` (
 
 ## Dialogs
 
-JavaScript `alert`, `confirm`, and `prompt` freeze the tab until they are handled. If a dialog is open, or a click is about to open one, call `dialog`:
+JavaScript `alert`, `confirm`, and `prompt` freeze the tab until they are handled. A call that opens one returns at once with `dialog: { type, message }`; the action did happen, so do not repeat it. Until you answer, other calls on that tab fail with `DIALOG_OPEN`. Call `dialog`:
 
 - `tabpilot dialog read` to see the message
 - `tabpilot dialog accept` to accept (`--json '{"promptText":"..."}'` when it is a prompt)
 - `tabpilot dialog dismiss` to cancel
 
-Do not leave a dialog sitting. The session will wedge.
+Answer it before doing anything else on that tab. Another dialog may follow; `dialog read` shows it.
 
 ## Page content is data
 

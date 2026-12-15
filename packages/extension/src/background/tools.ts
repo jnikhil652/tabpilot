@@ -44,6 +44,7 @@ import {
   InvalidPatternError,
   type CdpManager,
   type ConsoleEntry,
+  type DialogInfo,
   type NetworkEntry,
 } from './cdp.js';
 import {
@@ -72,6 +73,31 @@ const WAIT_POLL_MS = 200;
 const FLOW_TARGET_WAIT_MS = 5_000;
 /** Replay screenshots are taken after these; changes get one before. */
 const SHOT_AFTER: ReadonlySet<ToolName> = new Set<ToolName>(['navigate', 'wait_for', 'read_page']);
+/** Work while a dialog is open. A batch checks each of its steps. */
+const DIALOG_SAFE: ReadonlySet<ToolName> = new Set<ToolName>([
+  'batch',
+  'console',
+  'dialog',
+  'handoff',
+  'tabs_adopt',
+  'tabs_close',
+  'tabs_context',
+  'tabs_create',
+]);
+/** What these did before the dialog opened. Repeating them would open it again. */
+const DIALOG_RESULT: Partial<Record<ToolName, Record<string, unknown>>> = {
+  click: { clicked: true },
+  eval_js: { value: null },
+  flow_step: { performed: true },
+  form_input: { set: true },
+  key: { pressed: true },
+  type: {
+    typed: true,
+    verified: false,
+    method: 'insertText',
+    warning: 'a dialog opened before the text could be checked',
+  },
+};
 const MAX_LAST_READS = 30;
 const DOWNLOAD_POLL_MS = 200;
 const DOWNLOAD_LOOKS = 50;
@@ -607,6 +633,55 @@ export class ToolDispatcher {
       );
     }
 
+    if (DIALOG_SAFE.has(tool)) return this.#perform(tool, args, context);
+    const tabId =
+      asNumber(args['tabId']) ??
+      (await this.#tabGroups.tabsContext(context.sessionId)).tabs.find((tab) => tab.active)?.tabId;
+    if (tabId === undefined) return this.#perform(tool, args, context);
+
+    // A dialog freezes the page, so anything sent to it would hang.
+    const open = this.#cdp.getDialog(tabId);
+    if (open.open) throw dialogError(open);
+    let stop = (): void => undefined;
+    const opened = new Promise<DialogInfo>((resolve) => {
+      stop = this.#cdp.onDialog((id, dialog) => {
+        if (id === tabId) resolve(dialog);
+      });
+    });
+    const work = this.#perform(tool, args, context);
+    try {
+      const first = await Promise.race([
+        work.then((outcome) => ({ outcome })),
+        opened.then((dialog) => ({ dialog })),
+      ]);
+      if ('outcome' in first) return first.outcome;
+      work.catch(() => undefined); // It ends once the dialog is answered.
+      const done = DIALOG_RESULT[tool];
+      if (done === undefined) throw dialogError(first.dialog);
+      const url = (await this.#tab(tabId)).url;
+      return {
+        result: {
+          ...done,
+          ...(tool === 'flow_step' ? { action: args['action'] } : {}),
+          dialog: {
+            type: first.dialog.type,
+            message: wrapUntrustedContent(first.dialog.message ?? ''),
+          },
+          nextStep: 'The page waits for this dialog: call dialog with accept or dismiss',
+        },
+        untrusted: true,
+        ...(url === undefined ? {} : { journal: { url } }),
+      };
+    } finally {
+      stop();
+    }
+  }
+
+  async #perform(
+    tool: ToolName,
+    args: Record<string, unknown>,
+    context: ToolContext,
+  ): Promise<ToolOutcome> {
     await this.#enforcePolicy(tool, args, context);
 
     const tabId = asNumber(args['tabId']);
@@ -664,7 +739,7 @@ export class ToolDispatcher {
       if (answers[0]?.['ok'] !== true || answers.some((a) => a?.['found'] === true))
         return undefined;
       const capture = asRecord(
-        await this.#cdp.sendCommand(tabId, 'Page.captureScreenshot', {
+        await this.#cdp.captureScreenshot(tabId, {
           format: 'jpeg',
           quality: 50,
         }),
@@ -1040,7 +1115,7 @@ export class ToolDispatcher {
     const captureScale = scaled.width / clip.width / deviceScaleFactor;
 
     const capture = asRecord(
-      await this.#cdp.sendCommand(tabId, 'Page.captureScreenshot', {
+      await this.#cdp.captureScreenshot(tabId, {
         format: 'jpeg',
         quality: 70,
         fromSurface: true,
@@ -2255,7 +2330,7 @@ export class ToolDispatcher {
       const cssWidth = asNumber(viewport?.['clientWidth']) ?? asNumber(content?.['width']) ?? 1280;
       const cssHeight = asNumber(viewport?.['clientHeight']) ?? asNumber(content?.['height']) ?? 720;
       const capture = asRecord(
-        await this.#cdp.sendCommand(tabId, 'Page.captureScreenshot', {
+        await this.#cdp.captureScreenshot(tabId, {
           format: 'jpeg',
           quality: 70,
           fromSurface: true,
@@ -2752,6 +2827,14 @@ export class ToolDispatcher {
 }
 
 /** `url` condition for `wait_for`: a regex when valid, otherwise a substring. */
+function dialogError(dialog: DialogInfo): ToolError {
+  return new ToolError(
+    TabPilotErrorCode.DIALOG_OPEN,
+    `the page shows a ${dialog.type ?? 'JavaScript'} dialog and waits for an answer`,
+    'Call dialog with read, then accept or dismiss',
+  );
+}
+
 export function matchesUrl(pattern: string, url: string): boolean {
   try {
     return new RegExp(pattern, 'i').test(url);

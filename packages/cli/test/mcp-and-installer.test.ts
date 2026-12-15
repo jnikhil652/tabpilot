@@ -12,7 +12,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 
-import { encodeNativeMessage, NativeMessageDecoder, TabPilotErrorCode } from '@tabpilot/protocol';
+import {
+  encodeNativeMessage,
+  NativeMessageDecoder,
+  TabPilotErrorCode,
+  TOOL_NAMES,
+} from '@tabpilot/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { parseCliToolArgs, runToolCli } from '../src/cli-tools.js';
@@ -25,7 +30,7 @@ import {
   runInstall,
   runUninstall,
 } from '../src/installer.js';
-import { createMcpToolHandler, formatMcpResult } from '../src/mcp.js';
+import { createMcpToolHandler, formatMcpResult, mcpInputSchema } from '../src/mcp.js';
 
 type Wire = Record<string, unknown>;
 
@@ -314,6 +319,16 @@ describe('DaemonClient and MCP result formatting', () => {
     const errorOutput = JSON.parse(errorLines.join('')) as Wire;
     expect(errorOutput['ok']).toBe(false);
     expect(isWire(errorOutput['error']) && errorOutput['error']['code']).toBe('INVALID_ARGS');
+  });
+});
+
+describe('MCP tool schemas', () => {
+  it('shows clients the arguments of every tool', () => {
+    expect(Object.keys(mcpInputSchema('click')!.shape)).toEqual(
+      expect.arrayContaining(['ref', 'x', 'y']),
+    );
+    expect(mcpInputSchema('wait_for')!.shape).not.toEqual({});
+    expect(TOOL_NAMES.filter((tool) => mcpInputSchema(tool) === undefined)).toEqual(['flow_step']);
   });
 });
 

@@ -39,3 +39,14 @@ Add `flows/packs/<name>.json`, import it in `packages/cli/binary/entry.js`, and 
 - [ ] No account names, ids or other personal details are in the file.
 - [ ] `changesData` is true if any step changes something, and the description says what.
 - [ ] Names start with the site, such as `github-`.
+
+## 0.8.1 fixes
+
+The benchmark in `bench/browser-tools/` found these:
+
+- A call that opens a JavaScript dialog used to hang for 30 seconds and leave the dialog
+  unanswerable. It now returns at once with the dialog's message.
+- `click`, `hover`, `drag`, `wait_for`, `file_upload` and `upload_image` showed MCP clients no
+  arguments. The CLI was not affected.
+- A screenshot taken while Chrome swapped pages hung for 30 seconds and failed. It is now asked
+  for again after one second.

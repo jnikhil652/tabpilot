@@ -10,6 +10,8 @@ page, and delete one item behind a confirmation dialog.
 - Each run starts with no settings, memory, skills or built-in tools, and with new random data.
 - The site's server state or an exact value decides success, not the agent's answer.
 - Tool versions are fixed in `run.mjs`. Every run is written to the results file, failures too.
+- A run that hangs is stopped after 5 minutes and counts as a failure. A run is `valid: false`
+  only if the tool never started.
 
 ## Limits
 

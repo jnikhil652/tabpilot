@@ -36,6 +36,7 @@ const SERVERS = {
   playwright: () => ({ command: 'npx', args: ['-y', PLAYWRIGHT, '--isolated', '--executable-path', chrome] }),
   devtools: () => ({ command: 'npx', args: ['-y', DEVTOOLS, '--isolated', '--executablePath', chrome, '--no-usage-statistics'] }),
 };
+const TIMEOUT_MS = 5 * 60_000;
 const SYSTEM =
   'You complete tasks in a web browser with the browser tools you have. Work until the task is done, then give a short final answer. Do not ask questions.';
 
@@ -57,7 +58,7 @@ function runAgent(tool, id, prompt) {
     let err = '';
     child.stdout.on('data', (chunk) => (out += chunk));
     child.stderr.on('data', (chunk) => (err += chunk));
-    const timer = setTimeout(() => child.kill(), 5 * 60_000);
+    const timer = setTimeout(() => child.kill(), TIMEOUT_MS);
     child.on('close', () => {
       clearTimeout(timer);
       fs.rmSync(cwd, { recursive: true, force: true });
@@ -76,7 +77,9 @@ for (let run = 1; run <= Number(options.runs); run += 1)
     for (const tool of options.tools.split(',')) {
       const id = `r${Date.now().toString(36)}`;
       const { prompt, check } = site.start(id, task);
+      const began = Date.now();
       const { events, raw, err } = await runAgent(tool, id, prompt);
+      const elapsed = Date.now() - began;
       if (options.transcripts) {
         fs.mkdirSync(options.transcripts, { recursive: true });
         fs.writeFileSync(path.join(options.transcripts, `${task}-${tool}-${run}.jsonl`), raw);
@@ -89,16 +92,16 @@ for (let run = 1; run <= Number(options.runs); run += 1)
       const usage = end?.usage ?? {};
       const row = {
         task, tool, run, model: options.model,
-        // A run where the tool never started says nothing about the tool.
-        valid: end !== undefined && init?.mcp_servers?.every((s) => s.status === 'connected') === true,
+        // Invalid only if the tool never started. A run that hangs is a failure.
+        valid: init?.mcp_servers?.every((s) => s.status === 'connected') === true,
         success: check(String(end?.result ?? '')),
         inputTokens: (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0),
         outputTokens: usage.output_tokens ?? 0,
-        turns: end?.num_turns, calls: calls.length, seconds: Math.round((end?.duration_ms ?? 0) / 100) / 10,
-        usd: end?.total_cost_usd, tools: init?.tools?.length, stop: end?.subtype ?? err.slice(-300),
+        turns: end?.num_turns, calls: calls.length, seconds: Math.round((end?.duration_ms ?? elapsed) / 100) / 10,
+        usd: end?.total_cost_usd, tools: init?.tools?.length, stop: end?.subtype ?? (elapsed >= TIMEOUT_MS ? 'timeout' : `no result: ${err.slice(-300)}`),
         callNames: calls,
       };
       fs.appendFileSync(options.out, `${JSON.stringify(row)}\n`);
-      console.log(`${task} ${tool} #${run}`, row.valid ? (row.success ? 'success' : 'FAILED') : 'INVALID', `${row.inputTokens} in, ${row.outputTokens} out, ${row.turns} turns, ${row.seconds}s, $${row.usd?.toFixed(3)}`);
+      console.log(`${task} ${tool} #${run}`, row.valid ? (row.success ? 'success' : 'FAILED') : 'INVALID', `${row.inputTokens} in, ${row.outputTokens} out, ${row.turns} turns, ${row.seconds}s, $${row.usd?.toFixed(3) ?? '?'} ${row.stop}`);
     }
 site.stop();

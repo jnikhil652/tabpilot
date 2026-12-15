@@ -278,6 +278,8 @@ export interface CdpEventWait {
 // Manager
 // ---------------------------------------------------------------------------
 
+const CAPTURE_RETRY_MS = [1000, 4000];
+
 export class CdpManager {
   readonly #chrome: ChromeLike;
   readonly #idleTimeoutMs: number;
@@ -288,6 +290,7 @@ export class CdpManager {
   readonly #tabs = new Map<number, TabState>();
   readonly #attachPromises = new Map<number, Promise<void>>();
   readonly #eventWaiters = new Set<CdpEventWaiter>();
+  readonly #dialogListeners = new Set<(tabId: number, dialog: DialogInfo) => void>();
   #listenersAttached = false;
 
   constructor(options: CdpManagerOptions = {}) {
@@ -371,6 +374,26 @@ export class CdpManager {
       return await this.#rawSend(tabId, method, params);
     } catch (cause) {
       throw new CdpError(`${method} failed — ${messageOf(cause)}`);
+    }
+  }
+
+  /**
+   * Chrome never answers a capture that arrives while it swaps pages, so ask
+   * again and take the first answer. A slow capture can still win.
+   */
+  async captureScreenshot(tabId: number, params: Record<string, unknown>): Promise<unknown> {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const ask = (): Promise<unknown> =>
+      this.sendCommand(tabId, 'Page.captureScreenshot', params);
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        ask().then(resolve, reject);
+        for (const wait of CAPTURE_RETRY_MS) {
+          timers.push(setTimeout(() => void ask().then(resolve, reject), wait));
+        }
+      });
+    } finally {
+      timers.forEach(clearTimeout);
     }
   }
 
@@ -489,14 +512,22 @@ export class CdpManager {
     return dialog === undefined ? { open: false } : { ...dialog };
   }
 
+  /** Call `listener` whenever a page opens a dialog. Returns how to stop. */
+  onDialog(listener: (tabId: number, dialog: DialogInfo) => void): () => void {
+    this.#dialogListeners.add(listener);
+    return () => void this.#dialogListeners.delete(listener);
+  }
+
   async handleDialog(tabId: number, accept: boolean, promptText?: string): Promise<DialogInfo> {
     const params: Record<string, unknown> = { accept };
     if (promptText !== undefined && promptText !== '') {
       params['promptText'] = promptText;
     }
+    const handled = this.#tabs.get(tabId)?.dialog;
     await this.sendCommand(tabId, 'Page.handleJavaScriptDialog', params);
     const state = this.#tabs.get(tabId);
-    if (state !== undefined) {
+    // The page may have opened another dialog straight away; keep that one.
+    if (state !== undefined && state.dialog === handled) {
       state.dialog = { open: false };
     }
     return { open: false };
@@ -662,6 +693,7 @@ export class CdpManager {
           message: asString(params['message']) ?? '',
           defaultPrompt: asString(params['defaultPrompt']),
         };
+        for (const listener of this.#dialogListeners) listener(tabId, { ...state.dialog });
         break;
       }
       case 'Page.javascriptDialogClosed': {
@@ -819,7 +851,9 @@ export class CdpManager {
     }
     const timer = setTimeout(() => {
       state.idleTimer = undefined;
-      void this.detach(state.tabId);
+      // Without the debugger nobody could answer the dialog any more.
+      if (state.dialog?.open === true) this.#touch(state);
+      else void this.detach(state.tabId);
     }, this.#idleTimeoutMs);
     (timer as unknown as { unref?: () => void }).unref?.();
     state.idleTimer = timer;
