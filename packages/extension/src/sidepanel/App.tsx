@@ -61,6 +61,7 @@ interface RecordingSummary {
 }
 
 interface PanelState {
+  readOnly: boolean;
   recording?: RecordingSummary;
   killSwitchActive: boolean;
   yoloMode: boolean;
@@ -99,6 +100,7 @@ interface ActivityEvent {
 const EMPTY_STATE: PanelState = {
   killSwitchActive: false,
   yoloMode: false,
+  readOnly: false,
   native: { connected: false, reconnectAttempt: 0, queued: 0 },
   identity: { loaded: false },
   sessions: [],
@@ -169,6 +171,12 @@ function kindLabel(kind: string): string {
   }
   if (kind === 'high_risk') {
     return 'High-risk action';
+  }
+  if (kind === 'rule') {
+    return 'Your rule';
+  }
+  if (kind === 'handoff') {
+    return 'Your turn';
   }
   return 'Site approval';
 }
@@ -306,6 +314,7 @@ function parseState(value: unknown): PanelState {
     ...(recording === undefined ? {} : { recording }),
     killSwitchActive: asBoolean(value['killSwitchActive']) ?? false,
     yoloMode: asBoolean(value['yoloMode']) ?? false,
+    readOnly: asBoolean(value['readOnly']) ?? false,
     native: {
       connected: asBoolean(native['connected']) ?? false,
       reconnectAttempt: asNumber(native['reconnectAttempt']) ?? 0,
@@ -700,6 +709,14 @@ export function App() {
     }
   };
 
+  const toggleReadOnly = async (): Promise<void> => {
+    const enabled = !state.readOnly;
+    const response = await send({ type: 'set_read_only', enabled });
+    if (!fail(response, 'Could not change read-only mode')) {
+      setState((current) => ({ ...current, readOnly: enabled }));
+    }
+  };
+
   const toggleYolo = async (): Promise<void> => {
     const enabled = !state.yoloMode;
     const response = await send({ type: 'set_yolo_mode', enabled });
@@ -944,13 +961,18 @@ export function App() {
               {approval.origin !== '' ? <p class="mono origin" title={approval.origin}>{approval.origin}</p> : null}
               <p>{approval.description}</p>
               {approval.tool !== undefined || approval.actionText ? <p class="meta">{[approval.tool, approval.actionText].filter(Boolean).join(' · ')}</p> : null}
-              <div class="actions">
+              {approval.kind === 'handoff' || approval.kind === 'rule' ? (
+                <div class="actions">
+                  <button type="button" class="primary" onClick={() => { void resolve(approval.id, 'allow_once'); }}>{approval.kind === 'handoff' ? 'Done, continue' : 'Allow once'}</button>
+                  <button type="button" onClick={() => { void resolve(approval.id, 'deny'); }}>{approval.kind === 'handoff' ? 'Cancel' : 'Deny'}</button>
+                </div>
+              ) : <div class="actions">
                 <button type="button" class="primary" onClick={() => { void resolve(approval.id, 'allow_once'); }}>Allow once</button>
                 <button type="button" onClick={() => { void resolve(approval.id, 'allow_agent'); }}>Allow agent</button>
                 <button type="button" onClick={() => { void resolve(approval.id, 'always'); }}>Always</button>
                 <button type="button" class="danger" onClick={() => { void resolve(approval.id, 'block'); }}>Block</button>
                 <button type="button" onClick={() => { void resolve(approval.id, 'deny'); }}>Deny</button>
-              </div>
+              </div>}
             </article>
           ))}
         </section>
@@ -993,6 +1015,7 @@ export function App() {
 
       {tab === 'settings' ? (
         <section class="panel settings-panel" role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
+          <div class="card"><div class="setting-heading"><div><h3>Read-only mode</h3><p class="meta">Agents can open and read pages in this profile, but not click, type, upload or run scripts.</p></div><button type="button" class="switch" role="switch" aria-label="Read-only mode" aria-checked={state.readOnly} onClick={() => { void toggleReadOnly(); }}><span /></button></div></div>
           <div class="card"><div class="setting-heading"><div><h3>YOLO Mode</h3><p class="meta">Auto-approves non-blocked sites &amp; actions. Blocklist, password redaction, and kill switch stay active.</p></div><button type="button" class="switch" role="switch" aria-label="YOLO Mode" aria-checked={state.yoloMode} onClick={() => { void toggleYolo(); }}><span /></button></div></div>
           <div class="card">
             <h3>Browser alias</h3>

@@ -16,7 +16,7 @@ import {
   resolveFileInput,
 } from './file-input';
 import { findElements, findExactElements, suggestTargets } from './find';
-import { extractPattern, extractTable, extractText } from './extract';
+import { extractPattern, extractTable, extractText, pageHasText } from './extract';
 import { AgentOverlay } from './overlay';
 import { extractPageText } from './page-text';
 import { describeElement, Recorder } from './recorder';
@@ -146,6 +146,9 @@ export function handleContentMessage(
         const matches = findExactElements(doc, role, name, registry);
         return { ok: true, count: matches.length, matches: matches.slice(0, 2) };
       }
+
+      case 'has_text':
+        return { ok: true, found: pageHasText(doc, asString(args['text']) ?? '') };
 
       case 'suggest_targets':
         return {

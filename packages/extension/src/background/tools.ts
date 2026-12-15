@@ -21,11 +21,15 @@ import {
   checkEvalJsSafety,
   isUrlBlocked,
   JournalTargetSchema,
+  evaluatePolicy,
+  HANDOFF_DEFAULT_TIMEOUT_MS,
+  PolicySchema,
   TabPilotErrorCode,
   TOOL_INPUT_SCHEMAS,
   wrapUntrustedContent,
   type BatchableToolName,
   type JournalMeta,
+  type Policy,
   type ToolCallMessage,
   type ToolName,
   type ToolResultMessage,
@@ -64,6 +68,7 @@ const NETWORK_IDLE_QUIET_MS = 500;
 const WAIT_POLL_MS = 200;
 /** How long a flow step waits for its target while the previous step's page loads. */
 const FLOW_TARGET_WAIT_MS = 5_000;
+const HANDOFF_POLL_MS = 1_000;
 const CLICK_SETTLE_MS = 50;
 /** Give up after about a second, for example on an element that never stops moving. */
 const CLICK_SETTLE_LOOKS = 20;
@@ -80,6 +85,7 @@ export interface ToolOutcome {
 export interface ToolContext {
   sessionId: string;
   agentName: string;
+  policy?: Policy;
 }
 
 interface FlowPointerGuard {
@@ -471,6 +477,8 @@ export class ToolDispatcher {
   readonly #fileChooserTimeoutMs: number;
   readonly #recording = new Set<number>();
   readonly #gifLog = new GifActionLog();
+  /** Tabs the user is working in. */
+  readonly #handoffTabs = new Set<number>();
   #killSwitch = false;
 
   constructor(options: ToolDispatcherOptions) {
@@ -549,6 +557,7 @@ export class ToolDispatcher {
       const outcome = await this.execute(tool as ToolName, args, {
         sessionId: call.sessionId,
         agentName: call.agentName ?? 'unknown-agent',
+        ...(call.policy === undefined ? {} : { policy: PolicySchema.parse(call.policy) }),
       });
       const journal = outcome.journal ?? (await this.#describe(asNumber(args['tabId']), undefined));
       return {
@@ -580,6 +589,8 @@ export class ToolDispatcher {
         NEXT_STEPS.resume,
       );
     }
+
+    await this.#enforcePolicy(tool, args, context);
 
     switch (tool) {
       case 'tabs_context':
@@ -712,6 +723,9 @@ export class ToolDispatcher {
 
       case 'wait_for':
         return this.#waitFor(args, context);
+
+      case 'handoff':
+        return this.#handoff(args, context);
 
       case 'file_upload':
         return this.#fileUpload(args, context);
@@ -1544,6 +1558,134 @@ export class ToolDispatcher {
   }
 
   // -- wait_for -------------------------------------------------------------
+
+  /** Runs before every tool, and before each step of a batch. */
+  async #enforcePolicy(
+    tool: ToolName,
+    args: Record<string, unknown>,
+    context: ToolContext,
+  ): Promise<void> {
+    await this.#approvals.init();
+    const tabId = asNumber(args['tabId']);
+    if (tabId !== undefined && this.#handoffTabs.has(tabId)) {
+      throw new ToolError(
+        TabPilotErrorCode.HANDOFF_ACTIVE,
+        'the user is working in this tab — wait for the handoff to finish',
+        'Wait for the handoff call to return',
+      );
+    }
+    if (tool === 'batch') return; // Its steps are checked one by one.
+    const policy: Policy = {
+      ...context.policy,
+      ...(this.#approvals.readOnly ? { readOnly: true } : {}),
+    };
+    if (policy.readOnly !== true && (policy.rules ?? []).length === 0) return;
+
+    const refuse = (reason: string): never => {
+      throw new ToolError(
+        TabPilotErrorCode.POLICY_DENIED,
+        reason,
+        'Tell the user what was refused; only they should change this setting',
+      );
+    };
+    const goingTo =
+      tool === 'navigate' || tool === 'tabs_create' ? asString(args['url']) : undefined;
+    if (goingTo !== undefined) {
+      const { deny } = evaluatePolicy(policy, { tool, args, url: goingTo });
+      if (deny !== undefined) refuse(deny);
+    }
+    const url = tabId === undefined ? undefined : (await this.#tab(tabId)).url;
+    const ref = asString(args['ref']);
+    const named =
+      tool === 'click' && tabId !== undefined && ref !== undefined
+        ? (await this.#describe(tabId, ref)).target?.name
+        : undefined;
+    const decision = evaluatePolicy(policy, {
+      tool,
+      args,
+      ...(url === undefined ? {} : { url }),
+      ...(named === undefined || named === '' ? {} : { targetName: named }),
+    });
+    // Leaving or closing a blocked page is always fine.
+    const leaving = tool === 'tabs_close' || goingTo !== undefined;
+    if (decision.deny !== undefined && !leaving) refuse(decision.deny);
+    if (tabId === undefined || url === undefined) return;
+    for (const account of decision.accounts) {
+      // oxlint-disable-next-line no-await-in-loop
+      const seen = await this.#content(tabId, 'has_text', { text: account });
+      if (seen['found'] !== true)
+        refuse(`"${account}" is not on this page, so it may be the wrong account`);
+    }
+    if (decision.ask !== undefined) {
+      await this.#approvals.requestRuleConfirmation({
+        sessionId: context.sessionId,
+        agentName: context.agentName,
+        origin: originOf(url) ?? url,
+        tool,
+        description: `${context.agentName}: ${decision.ask}. Your rule asks every time.`,
+        tabId,
+      });
+      if (originOf((await this.#tab(tabId)).url ?? '') !== originOf(url))
+        refuse('the page changed while waiting for your answer');
+    }
+  }
+
+  async #handoff(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
+    const tabId = await this.#openTab(args, context);
+    const url = await this.#gateOrigin(context, tabId, 'handoff');
+    const condition = { text: asString(args['text']), url: asString(args['url']) };
+    let approvalId: string | undefined;
+    let waiting = true;
+    let resumedBy: 'user' | 'condition' = 'user';
+    this.#handoffTabs.add(tabId);
+    const watch = async (): Promise<void> => {
+      if (condition.text === undefined && condition.url === undefined) return;
+      while (waiting) {
+        await this.#sleep(HANDOFF_POLL_MS);
+        if (!waiting || approvalId === undefined) continue;
+        try {
+          const now = (await this.#tab(tabId)).url ?? '';
+          const textSeen =
+            condition.text === undefined ||
+            (await this.#content(tabId, 'has_text', { text: condition.text }))['found'] === true;
+          const urlSeen = condition.url === undefined || new RegExp(condition.url, 'i').test(now);
+          if (textSeen && urlSeen && waiting) {
+            resumedBy = 'condition';
+            await this.#approvals.resolveApproval(approvalId, 'allow_once');
+            return;
+          }
+        } catch {
+          // The page is loading while the user works in it.
+        }
+      }
+    };
+    try {
+      if (condition.url !== undefined) new RegExp(condition.url, 'i');
+      const done = this.#approvals.requestHandoff(
+        {
+          sessionId: context.sessionId,
+          agentName: context.agentName,
+          origin: originOf(url) ?? url,
+          tool: 'handoff',
+          description: `${context.agentName} needs you: ${String(args['reason'])}`,
+          tabId,
+        },
+        asNumber(args['timeoutMs']) ?? HANDOFF_DEFAULT_TIMEOUT_MS,
+        (id) => {
+          approvalId = id;
+        },
+      );
+      void watch();
+      await done;
+    } finally {
+      waiting = false;
+      this.#handoffTabs.delete(tabId);
+    }
+    return {
+      result: { resumedBy, url: (await this.#tab(tabId)).url ?? '' },
+      untrusted: false,
+    };
+  }
 
   async #waitFor(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
     const tabId = await this.#openTab(args, context);

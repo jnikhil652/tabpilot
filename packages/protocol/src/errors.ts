@@ -14,6 +14,10 @@ export enum TabPilotErrorCode {
   NO_BROWSER_CONNECTED = 'NO_BROWSER_CONNECTED',
   DIALOG_OPEN = 'DIALOG_OPEN',
   CDP_ERROR = 'CDP_ERROR',
+  /** Read-only mode, a site rule or an account check refused the action. */
+  POLICY_DENIED = 'POLICY_DENIED',
+  /** The user is working in this tab; see the `handoff` tool. */
+  HANDOFF_ACTIVE = 'HANDOFF_ACTIVE',
   INVALID_ARGS = 'INVALID_ARGS',
   NOT_FOUND = 'NOT_FOUND',
   /** Nothing is accepting connections on the daemon socket, or the connect failed. */

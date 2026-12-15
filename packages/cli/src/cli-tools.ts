@@ -215,6 +215,16 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
       ...tabId,
     },
   },
+  handoff: {
+    positionals: ['reason'],
+    flags: {
+      reason: flag('reason', 'string'),
+      text: flag('text', 'string'),
+      url: flag('url', 'string'),
+      'timeout-ms': flag('timeoutMs', 'number'),
+      ...tabId,
+    },
+  },
   file_upload: {
     positionals: ['ref'],
     flags: {
@@ -316,9 +326,11 @@ export interface ParsedCliToolArgs {
   session?: string;
   agent?: string;
   browser?: string;
+  readOnly?: boolean;
 }
 
 interface ParseState {
+  readOnly?: boolean;
   session?: string;
   agent?: string;
   browser?: string;
@@ -448,6 +460,10 @@ function parseArgv(argv: readonly string[], spec: ToolArgSpec): ParseState {
       state[name] = taken.value;
       continue;
     }
+    if (name === 'read-only') {
+      state.readOnly = true;
+      continue;
+    }
     if (name === 'json' || name === 'args') {
       const taken = takeValue(argv, index, inline, name);
       index = taken.nextIndex;
@@ -543,6 +559,9 @@ export function parseCliToolArgs(toolName: string, argv: readonly string[]): Par
   }
   if (state.agent !== undefined) {
     parsed.agent = state.agent;
+  }
+  if (state.readOnly === true) {
+    parsed.readOnly = true;
   }
   if (state.browser !== undefined) {
     parsed.browser = state.browser;
@@ -660,6 +679,7 @@ export async function runToolCli(
         ...(options.socketPath === undefined ? {} : { socketPath: options.socketPath }),
         agentName: parsed.agent ?? 'tabpilot-cli',
         ...(parsed.session === undefined ? {} : { sessionName: parsed.session }),
+        ...(parsed.readOnly === true ? { readOnly: true } : {}),
         autoStart: options.autoStart ?? true,
         ...(options.defaultTimeoutMs === undefined
           ? {}

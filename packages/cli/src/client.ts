@@ -32,6 +32,7 @@ import {
   SWITCH_BROWSER_DEFAULT_TIMEOUT_MS,
   SWITCH_BROWSER_MAX_TIMEOUT_MS,
   type TabPilotError,
+  HANDOFF_DEFAULT_TIMEOUT_MS,
   TabPilotErrorCode,
   type ToolName,
   type ToolResultMessage,
@@ -58,6 +59,8 @@ export interface DaemonClientOptions {
   /** Agent name sent in `hello`. Defaults to `tabpilot-cli`. */
   agentName?: string;
   /** Optional `TABPILOT_SESSION`-style session name. */
+  /** Refuse changes in this session. Defaults to `TABPILOT_READ_ONLY=1`. */
+  readOnly?: boolean;
   sessionName?: string;
   /** Spawn the daemon when the socket is absent. Default true. */
   autoStart?: boolean;
@@ -563,6 +566,7 @@ export class DaemonClient {
   readonly socketPath: string;
   readonly agentName: string;
   readonly sessionName?: string;
+  readonly readOnly: boolean;
 
   private readonly autoStart: boolean;
   private readonly startTimeoutMs: number;
@@ -584,6 +588,8 @@ export class DaemonClient {
     this.socketPath = options.socketPath ?? getSocketPath();
     this.agentName = options.agentName ?? 'tabpilot-cli';
     this.sessionName = options.sessionName;
+    this.readOnly =
+      options.readOnly === true || /^(1|true)$/i.test(process.env['TABPILOT_READ_ONLY'] ?? '');
     this.autoStart = options.autoStart ?? true;
     this.startTimeoutMs = options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
     this.defaultToolTimeoutMs = options.defaultToolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
@@ -625,6 +631,10 @@ export class DaemonClient {
    * outlive that budget; other tools keep the default.
    */
   private timeoutFor(tool: ToolName, args: Record<string, unknown>): number {
+    if (tool === 'handoff') {
+      const wait = args['timeoutMs'];
+      return (typeof wait === 'number' ? wait : HANDOFF_DEFAULT_TIMEOUT_MS) + 10_000;
+    }
     if (tool !== 'switch_browser') {
       return this.defaultToolTimeoutMs;
     }
@@ -935,6 +945,9 @@ export class DaemonClient {
     };
     if (this.sessionName !== undefined && this.sessionName !== '') {
       hello['sessionName'] = this.sessionName;
+    }
+    if (this.readOnly) {
+      hello['readOnly'] = true;
     }
 
     return new Promise<DaemonHelloAck>((resolve, reject) => {

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { TabPilotErrorSchema } from './errors.js';
+import { PolicySchema } from './policy.js';
 import { BrowserAliasSchema, TOOL_INPUT_SCHEMAS, ToolNameSchema } from './tools.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -16,6 +17,8 @@ export const HelloMessageSchema = z.object({
   browserAlias: BrowserAliasSchema.optional(),
   agentName: z.string().optional(),
   sessionName: z.string().optional(),
+  /** Refuse changes for the rest of this session. Cannot be undone by a later hello. */
+  readOnly: z.boolean().optional(),
   pid: z.number().int().nonnegative().optional(),
 });
 
@@ -64,6 +67,8 @@ const ToolCallMessageBaseSchema = z.object({
   tool: ToolNameSchema,
   args: z.record(z.string(), z.unknown()),
   timeoutMs: z.number().int().positive().optional(),
+  /** Added by the daemon for the extension to enforce. */
+  policy: PolicySchema.optional(),
 });
 
 function validateToolCallArgs(

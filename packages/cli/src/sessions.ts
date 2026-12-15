@@ -110,6 +110,8 @@ export interface AgentSession {
   agentName: string;
   /** Optional user-facing session name from `TABPILOT_SESSION` / `--session`. */
   sessionName?: string;
+  /** Set once by the client; stays for the life of the session. */
+  readOnly?: boolean;
   /** Chrome tab-group title, e.g. `Codex · a3f`. */
   tabGroupLabel: string;
   tabGroupColor: TabGroupColor;

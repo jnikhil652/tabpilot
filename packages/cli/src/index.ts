@@ -31,6 +31,7 @@ import {
 import { buildDraft, finishDraft, isDraft } from './flow-draft.js';
 import { readSessionRun } from './journal.js';
 import { runMcpServer } from './mcp.js';
+import { getRulesPath, readRules } from './rules.js';
 import { bindFlow, fixFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
 
@@ -59,6 +60,7 @@ Usage:
   tabpilot uninstall [options]  remove the integration (keeps the binary)
   tabpilot fetch <handle>       fetch a large result stored by the daemon
   tabpilot flow list            list installed saved flows
+  tabpilot rules                check and show your site rules (~/.tabpilot/rules.json)
   tabpilot flow draft <name> --session <name>   draft a flow from what a session did
   tabpilot flow save <file>     validate and install one flow or finished draft
   tabpilot flow run <name> --input <json> [--tab-id <id>]
@@ -264,6 +266,21 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     case 'fetch': {
       return runToolCli('fetch_handle', rest);
+    }
+    case 'rules': {
+      const file = getRulesPath();
+      try {
+        const rules = readRules(file);
+        process.stdout.write(
+          `${JSON.stringify({ ok: true, file, exists: fs.existsSync(file), ...rules }, null, 2)}\n`,
+        );
+        return 0;
+      } catch (cause) {
+        process.stderr.write(
+          `${JSON.stringify({ ok: false, error: cause instanceof Error ? cause.message : String(cause) })}\n`,
+        );
+        return 1;
+      }
     }
     case 'flow': {
       const subcommand = rest[0];

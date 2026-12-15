@@ -33,12 +33,18 @@ import {
   TOOL_NAMES,
   JournalMetaSchema,
   RecordedActionPayloadSchema,
+  compareVersions,
+  evaluatePolicy,
+  HANDOFF_DEFAULT_TIMEOUT_MS,
+  isWriteCall,
+  type Policy,
   type JournalMeta,
   versionMismatchHint,
 } from '@tabpilot/protocol';
 
 import { AuditLogger, type AuditStatus } from './audit.js';
 import { Journal } from './journal.js';
+import { getRulesPath, readRules } from './rules.js';
 import {
   daemonSocketError,
   isDaemonSocketPermissionErrno,
@@ -67,6 +73,8 @@ export interface DaemonOptions {
   auditDir?: string;
   /** Action journals. Defaults to `runs` next to the audit directory. */
   runsDir?: string;
+  /** Site rules. Defaults to `rules.json` next to the audit directory. */
+  rulesPath?: string;
   /** Defaults to `<home>/payloads`. */
   payloadsDir?: string;
   /** Results over this size are replaced by a handle. Default 32 KiB. */
@@ -96,6 +104,15 @@ export interface DaemonOptions {
    * prints the same line when it receives the `browser_wait` event.
    */
   notice?: (text: string) => void;
+}
+
+/** First extension that enforces site rules. */
+const MIN_POLICY_EXTENSION = '0.6.0';
+
+const tabKey = (browserId: string, tabId: number): string => `${browserId}:${tabId}`;
+
+function handoffTimeout(args: Record<string, unknown>): number {
+  return typeof args['timeoutMs'] === 'number' ? args['timeoutMs'] : HANDOFF_DEFAULT_TIMEOUT_MS;
 }
 
 interface Peer {
@@ -209,6 +226,9 @@ export class TabPilotDaemon {
   readonly pidPath: string;
   readonly audit: AuditLogger;
   private readonly journal: Journal;
+  private readonly rulesPath: string;
+  /** Tabs the user is working in right now. */
+  private readonly handoffTabs = new Set<string>();
   readonly payloadStore: PayloadStore;
   readonly sessions: SessionManager;
 
@@ -256,6 +276,11 @@ export class TabPilotDaemon {
           : path.join(path.dirname(options.auditDir), 'runs')),
     });
     this.journal.prune();
+    this.rulesPath =
+      options.rulesPath ??
+      (options.auditDir === undefined
+        ? getRulesPath()
+        : path.join(path.dirname(options.auditDir), 'rules.json'));
     this.payloadStore = new PayloadStore({
       dir: options.payloadsDir ?? getPayloadsDir(),
       maxInlineBytes: this.maxInlineBytes,
@@ -564,6 +589,9 @@ export class TabPilotDaemon {
       sessionName: hello.sessionName,
       connectionId: peer.id,
     });
+    if (hello.readOnly === true) {
+      session.readOnly = true;
+    }
     peer.role = 'client';
     peer.sessionId = session.sessionId;
     this.clients.set(session.sessionId, peer);
@@ -792,7 +820,21 @@ export class TabPilotDaemon {
       return this.runLocalTool(tool, record, args);
     }
 
+    const policy = this.policyFor(record.sessionId);
+    if ('problem' in policy) {
+      return this.policyDenied(policy.problem);
+    }
+    if (policy.readOnly === true && isWriteCall(tool, args)) {
+      return this.policyDenied(`read-only mode is on, so ${tool} is refused`);
+    }
+
     const url = args['url'];
+    if (typeof url === 'string' && (tool === 'navigate' || tool === 'tabs_create')) {
+      const { deny } = evaluatePolicy(policy, { tool, args, url });
+      if (deny !== undefined) {
+        return this.policyDenied(deny);
+      }
+    }
     if (typeof url === 'string') {
       const block = isUrlBlocked(url, this.blockedUrlPatterns);
       if (block.blocked) {
@@ -854,10 +896,40 @@ export class TabPilotDaemon {
       };
     }
 
+    const extVersion = this.sessions
+      .listBrowsers()
+      .find((browser) => browser.browserId === browserId)?.extVersion;
+    if (
+      (policy.rules ?? []).length > 0 &&
+      compareVersions(extVersion ?? '0.0.0', MIN_POLICY_EXTENSION) < 0
+    ) {
+      // An older extension would ignore the rules without saying so.
+      return this.policyDenied(
+        `your site rules need TabPilot extension ${MIN_POLICY_EXTENSION} or later — reload it at chrome://extensions`,
+      );
+    }
     const dispatch = (): Promise<ToolResultPayload> =>
-      this.dispatchToHost(record, browserId, tool, args);
+      this.dispatchToHost(record, browserId, tool, args, policy);
 
     const tabId = args['tabId'];
+    if (typeof tabId === 'number' && this.handoffTabs.has(tabKey(browserId, tabId))) {
+      return {
+        ok: false,
+        error: createToolError(
+          TabPilotErrorCode.HANDOFF_ACTIVE,
+          'the user is working in this tab — wait for the handoff to finish',
+        ),
+      };
+    }
+    if (typeof tabId === 'number' && tool === 'handoff') {
+      const key = tabKey(browserId, tabId);
+      this.handoffTabs.add(key);
+      try {
+        return await this.sessions.withTabLock(tabId, dispatch);
+      } finally {
+        this.handoffTabs.delete(key);
+      }
+    }
     if (typeof tabId === 'number') {
       return this.sessions.withTabLock(tabId, dispatch);
     }
@@ -865,6 +937,30 @@ export class TabPilotDaemon {
       return this.sessions.withFocusLock(dispatch);
     }
     return dispatch();
+  }
+
+  private policyFor(sessionId: string): Policy | { problem: string } {
+    let rules: Policy;
+    try {
+      rules = readRules(this.rulesPath);
+    } catch (cause) {
+      // Guessing around a broken file could allow what the user meant to block.
+      return { problem: `${errorMessage(cause)} — fix it, then retry` };
+    }
+    const readOnly =
+      rules.readOnly === true || this.sessions.getSession(sessionId)?.readOnly === true;
+    return { ...rules, ...(readOnly ? { readOnly } : {}) };
+  }
+
+  private policyDenied(reason: string): ToolResultPayload {
+    return {
+      ok: false,
+      error: createToolError(
+        TabPilotErrorCode.POLICY_DENIED,
+        reason,
+        'Tell the user what was refused; only they should change this setting',
+      ),
+    };
   }
 
   private runLocalTool(
@@ -1215,6 +1311,7 @@ export class TabPilotDaemon {
     browserId: string,
     tool: string,
     args: Record<string, unknown>,
+    policy: Policy,
   ): Promise<ToolResultPayload> {
     const host = this.hosts.get(browserId);
     if (host === undefined || host.closed) {
@@ -1241,7 +1338,7 @@ export class TabPilotDaemon {
             'browser did not answer — check the TabPilot extension is connected',
           ),
         });
-      }, this.toolTimeoutMs);
+      }, tool === 'handoff' ? handoffTimeout(args) + 5_000 : this.toolTimeoutMs);
       timer.unref();
 
       this.pendingHostCalls.set(wireId, { wireId, host, record, resolve, timer });
@@ -1254,6 +1351,7 @@ export class TabPilotDaemon {
         browserId,
         tool,
         args,
+        ...(Object.keys(policy).length === 0 ? {} : { policy }),
       });
     });
   }

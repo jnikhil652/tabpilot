@@ -43,6 +43,7 @@ export interface BackgroundState {
   recording?: RecordingState;
   killSwitchActive: boolean;
   yoloMode: boolean;
+  readOnly: boolean;
   native: NativePortStatus;
   /** Immutable profile id and optional display alias, as last loaded/saved. */
   identity: BrowserIdentitySnapshot;
@@ -290,6 +291,7 @@ export function createBackgroundRuntime(
       ...(recordingNow === undefined ? {} : { recording: recordingNow }),
       killSwitchActive: tools.killSwitchActive,
       yoloMode: approvals.yoloMode,
+      readOnly: approvals.readOnly,
       native: nativePort.status,
       identity: identity.snapshot(),
       sessions: tabGroups.listSessions(),
@@ -344,6 +346,18 @@ export function createBackgroundRuntime(
           broadcast({ type: 'tabpilot_state', payload: { yoloMode: enabled } });
           return { ok: true, yoloMode: enabled };
         }).catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
+      }
+
+      case 'set_read_only': {
+        const enabled = asBoolean(message['enabled']);
+        const from = isRecord(sender) ? (asString(sender['url']) ?? '') : '';
+        if (enabled === undefined || !from.startsWith('chrome-extension://')) {
+          return Promise.resolve({ ok: false, error: 'enabled is required' });
+        }
+        return approvals
+          .setReadOnly(enabled)
+          .then(() => ({ ok: true, readOnly: enabled }))
+          .catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
       }
 
       case 'resolve_approval': {

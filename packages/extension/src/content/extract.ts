@@ -40,3 +40,19 @@ export function extractPattern(text: string, pattern: string): string | undefine
   const value = new RegExp(pattern).exec(text)?.[1];
   return value === undefined ? undefined : clean(value).slice(0, MAX_TEXT);
 }
+
+/**
+ * Is this text anywhere the user could see it? Account names often sit only in
+ * the label of an avatar button, so labels count as well. Field values do not:
+ * an agent could type them.
+ */
+export function pageHasText(doc: Document, text: string): boolean {
+  const wanted = clean(text).toLowerCase();
+  if (wanted === '') return false;
+  const has = (value: string | null | undefined): boolean =>
+    clean(value ?? '').toLowerCase().includes(wanted);
+  if (has(doc.body?.innerText ?? doc.body?.textContent)) return true;
+  return [...doc.querySelectorAll('[aria-label], [alt], [title]')].some(
+    (el) => has(el.getAttribute('aria-label')) || has(el.getAttribute('alt')) || has(el.getAttribute('title')),
+  );
+}

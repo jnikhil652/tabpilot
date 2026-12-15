@@ -21,7 +21,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DaemonClient } from '../src/client.js';
-import { parseCliToolArgs, toolUsage } from '../src/cli-tools.js';
+import { parseCliToolArgs, runToolCli, toolUsage } from '../src/cli-tools.js';
+import { getRulesPath } from '../src/rules.js';
 import { type DaemonOptions, startDaemon, type TabPilotDaemon, switchBrowserWaitNotice } from '../src/daemon.js';
 import { main } from '../src/index.js';
 import {
@@ -1003,6 +1004,36 @@ describe('payload offloading', () => {
 });
 
 describe('safety', () => {
+  it('keeps a session read-only after --read-only, even when the flag is left out', async () => {
+    await startTestDaemon();
+    const host = await openHost();
+    const run = async (...argv: string[]): Promise<string> => {
+      const out: string[] = [];
+      await runToolCli('click', [...argv, '--tab-id', '1', '--ref', 'ref_1'], {
+        socketPath: getSocketPath(),
+        autoStart: false,
+        stdout: (text) => out.push(text),
+      });
+      return out.join('');
+    };
+    expect(await run('--session', 'ro', '--read-only')).toContain('POLICY_DENIED');
+    expect(await run('--session', 'ro')).toContain('POLICY_DENIED');
+    expect(host.toolCalls()).toHaveLength(0);
+  });
+
+  it('refuses to act when site rules exist but the extension cannot enforce them', async () => {
+    const daemon = await startTestDaemon();
+    expect(daemon).toBeDefined();
+    const host = await openHost();
+    fs.writeFileSync(getRulesPath(), '{"rules":[{"site":"a.example","access":"ask"}]}');
+    const client = await openClient();
+    const sessionId = (await client.hello('codex'))['sessionId'] as string;
+    const result = await client.call(sessionId, 'find', { tabId: 1, query: 'x' });
+    expect(errorCodeOf(result)).toBe('POLICY_DENIED');
+    expect(JSON.stringify(result)).toContain('0.6.0 or later');
+    expect(host.toolCalls()).toHaveLength(0);
+  });
+
   it('rejects a navigate to a blocked bank URL without contacting the browser', async () => {
     await startTestDaemon();
     const host = await openHost();

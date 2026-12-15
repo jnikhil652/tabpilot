@@ -31,11 +31,12 @@ import { NEXT_STEPS, ToolError } from './errors.js';
 export const APPROVALS_STORAGE_KEY = 'tabpilot.approvals';
 export const SITE_SETTINGS_STORAGE_KEY = 'tabpilot.siteSettings';
 export const YOLO_MODE_STORAGE_KEY = 'tabpilot.yoloMode';
+export const READ_ONLY_STORAGE_KEY = 'tabpilot.readOnly';
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 
 export type ApprovalDecision = 'allow_once' | 'allow_agent' | 'always' | 'block' | 'deny';
 export type StoredApprovalDecision = 'always' | 'allow_agent' | 'block';
-export type ApprovalKind = 'site' | 'high_risk' | 'adopt';
+export type ApprovalKind = 'site' | 'high_risk' | 'adopt' | 'rule' | 'handoff';
 
 export interface ApprovalRule {
   origin: string;
@@ -348,9 +349,13 @@ export class ApprovalManager {
   #managedLoaded = false;
   #panelOpen = false;
   #yoloMode = false;
+  #readOnly = false;
   readonly #onStorageChanged = (changes: Record<string, { newValue?: unknown }>, area: string): void => {
     if (area === 'local' && changes[YOLO_MODE_STORAGE_KEY] !== undefined) {
       this.#applyYoloMode(changes[YOLO_MODE_STORAGE_KEY]?.newValue === true);
+    }
+    if (area === 'local' && changes[READ_ONLY_STORAGE_KEY] !== undefined) {
+      this.#readOnly = changes[READ_ONLY_STORAGE_KEY]?.newValue === true;
     }
   };
 
@@ -373,6 +378,17 @@ export class ApprovalManager {
 
   get yoloMode(): boolean {
     return this.#yoloMode;
+  }
+
+  get readOnly(): boolean {
+    return this.#readOnly;
+  }
+
+  /** The user's switch for this browser profile. Agents have no way to change it. */
+  async setReadOnly(enabled: boolean): Promise<void> {
+    await this.#ensureLoaded();
+    await this.#chrome.storage?.local?.set({ [READ_ONLY_STORAGE_KEY]: enabled });
+    this.#readOnly = enabled;
   }
 
   async setYoloMode(enabled: boolean): Promise<void> {
@@ -612,6 +628,38 @@ export class ApprovalManager {
     await this.#storeIfGranted(input.origin, input.agentName, decision);
   }
 
+  /** A site rule asks every time, also in YOLO mode. The answer is never stored. */
+  async requestRuleConfirmation(
+    input: Omit<PendingApprovalInfo, 'id' | 'kind' | 'createdAt' | 'timeoutMs'>,
+  ): Promise<void> {
+    await this.#ensureLoaded();
+    const decision = await this.#request({ ...input, kind: 'rule' });
+    if (decision === 'deny' || decision === 'block') {
+      throw new ToolError(
+        TabPilotErrorCode.POLICY_DENIED,
+        'the user refused this action',
+        'Do not retry it another way; ask the user how to continue',
+      );
+    }
+  }
+
+  /** Wait for the user to finish in a tab. `onOpen` gets the id to settle it early. */
+  async requestHandoff(
+    input: Omit<PendingApprovalInfo, 'id' | 'kind' | 'createdAt' | 'timeoutMs'>,
+    timeoutMs: number,
+    onOpen: (id: string) => void,
+  ): Promise<void> {
+    await this.#ensureLoaded();
+    const decision = await this.#request({ ...input, kind: 'handoff' }, { timeoutMs, onOpen });
+    if (decision === 'deny' || decision === 'block') {
+      throw new ToolError(
+        TabPilotErrorCode.POLICY_DENIED,
+        'the user cancelled the handoff',
+        'Ask the user how to continue',
+      );
+    }
+  }
+
   /** Ask the user to let a session adopt one of their existing tabs. */
   async requestAdoptApproval(input: {
     sessionId: string;
@@ -664,7 +712,8 @@ export class ApprovalManager {
       clearTimeout(entry.timer);
     }
 
-    if (decision === 'allow_agent' || decision === 'always' || decision === 'block') {
+    const oneTime = entry.info.kind === 'rule' || entry.info.kind === 'handoff';
+    if (!oneTime && (decision === 'allow_agent' || decision === 'always' || decision === 'block')) {
       await this.#storeIfGranted(entry.info.origin, entry.info.agentName, decision);
     }
 
@@ -710,7 +759,12 @@ export class ApprovalManager {
     const local = this.#chrome.storage?.local;
     if (local !== undefined) {
       try {
-        const raw = await local.get([APPROVALS_STORAGE_KEY, YOLO_MODE_STORAGE_KEY]);
+        const raw = await local.get([
+          APPROVALS_STORAGE_KEY,
+          YOLO_MODE_STORAGE_KEY,
+          READ_ONLY_STORAGE_KEY,
+        ]);
+        this.#readOnly = raw[READ_ONLY_STORAGE_KEY] === true;
         this.#rules = normalizeRules(raw[APPROVALS_STORAGE_KEY]);
         this.#applyYoloMode(raw[YOLO_MODE_STORAGE_KEY] === true);
       } catch (cause) {
@@ -789,25 +843,29 @@ export class ApprovalManager {
 
   #request(
     input: Omit<PendingApprovalInfo, 'id' | 'createdAt' | 'timeoutMs'>,
+    options: { timeoutMs?: number; onOpen?: (id: string) => void } = {},
   ): Promise<ApprovalDecision> {
+    const timeoutMs = options.timeoutMs ?? this.#timeoutMs;
     const info: PendingApprovalInfo = {
       ...input,
       id: newApprovalId(),
       createdAt: this.#now(),
-      timeoutMs: this.#timeoutMs,
+      timeoutMs,
     };
 
     return new Promise<ApprovalDecision>((resolve, reject) => {
       const entry: PendingEntry = { info, resolve, reject };
-      if (this.#timeoutMs > 0) {
+      if (timeoutMs > 0) {
         const timer = setTimeout(() => {
           this.#pending.delete(info.id);
           this.#syncBadge();
           reject(
             new ToolError(
               TabPilotErrorCode.APPROVAL_TIMEOUT,
-              'approval timed out — approve the site in the side panel and retry',
-              NEXT_STEPS.approval,
+              info.kind === 'handoff'
+                ? 'the user did not finish in time — ask them before trying again'
+                : 'approval timed out — approve the site in the side panel and retry',
+              info.kind === 'handoff' ? 'Ask the user how to continue' : NEXT_STEPS.approval,
               { origin: info.origin },
             ),
           );
@@ -817,12 +875,13 @@ export class ApprovalManager {
             decision: 'deny',
             approval: info,
           });
-        }, this.#timeoutMs);
+        }, timeoutMs);
         (timer as unknown as { unref?: () => void }).unref?.();
         entry.timer = timer;
       }
 
       this.#pending.set(info.id, entry);
+      options.onOpen?.(info.id);
       this.#syncBadge();
       this.#notifyPanel({ type: 'approval_pending', approval: info });
       if (!this.#panelOpen) {
@@ -871,7 +930,8 @@ export class ApprovalManager {
       const created = notifications.create(`tabpilot-approval-${info.id}`, {
         type: 'basic',
         iconUrl: 'icons/icon-128.png',
-        title: 'TabPilot needs your approval',
+        title:
+          info.kind === 'handoff' ? 'Your agent needs you' : 'TabPilot needs your approval',
         message: info.description,
         priority: 2,
         requireInteraction: true,

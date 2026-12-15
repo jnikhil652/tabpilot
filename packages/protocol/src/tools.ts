@@ -32,6 +32,7 @@ export const TOOL_NAMES = [
   'dialog',
   'fetch_handle',
   'flow_step',
+  'handoff',
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -647,6 +648,23 @@ export const FlowStepInputSchema = z.discriminatedUnion('action', [
     pattern: z.string().min(1).max(300).optional(),
   }).strict(),
 ]);
+export const HANDOFF_DEFAULT_TIMEOUT_MS = 300_000;
+export const HANDOFF_MAX_TIMEOUT_MS = 600_000;
+export const HandoffInputSchema = z
+  .object({
+    ...tabIdField,
+    /** Shown to the user: what they need to do. */
+    reason: z.string().trim().min(1).max(300),
+    /** Also resume when this text or URL pattern appears. */
+    text: z.string().min(1).optional(),
+    url: z.string().min(1).optional(),
+    timeoutMs: z.number().int().min(1000).max(HANDOFF_MAX_TIMEOUT_MS).optional(),
+  })
+  .strict();
+export const HandoffOutputSchema = z.object({
+  resumedBy: z.enum(['user', 'condition']),
+  url: z.string(),
+});
 export const FlowSuggestionSchema = z.object({ role: z.string(), name: z.string() });
 export type FlowSuggestion = z.infer<typeof FlowSuggestionSchema>;
 export const FlowStepOutputSchema = z.object({
@@ -689,6 +707,7 @@ export const TOOL_INPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   dialog: DialogInputSchema,
   fetch_handle: FetchHandleInputSchema,
   flow_step: FlowStepInputSchema,
+  handoff: HandoffInputSchema,
 };
 
 export const TOOL_OUTPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
@@ -723,6 +742,7 @@ export const TOOL_OUTPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
   dialog: DialogOutputSchema,
   fetch_handle: FetchHandleOutputSchema,
   flow_step: FlowStepOutputSchema,
+  handoff: HandoffOutputSchema,
 };
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
@@ -761,6 +781,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
     'Pin the session to a browser profile, waiting for that profile to connect if needed. With no id or alias, wait for a new profile.',
   dialog: 'Read, accept, or dismiss a JavaScript dialog.',
   fetch_handle: 'Fetch a large result previously stored by the daemon.',
+  handoff:
+    'Give the tab to the user for something only they can do (login code, CAPTCHA, payment), and wait until they press Done or a condition appears.',
   flow_step:
     'Run one saved-flow step (click, fill, check or extract) with exact targeting and an expected-origin guard.',
 };
