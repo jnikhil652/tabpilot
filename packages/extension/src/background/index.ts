@@ -29,6 +29,7 @@ import {
   type ActiveTabShare,
   type SessionSummary,
 } from './tab-groups.js';
+import { RecordingManager, type RecordingState } from './recording.js';
 import { ToolDispatcher } from './tools.js';
 
 export const TOGGLE_SIDEPANEL_COMMAND = 'toggle-sidepanel';
@@ -38,6 +39,8 @@ export const KILL_SWITCH_STORAGE_KEY = 'tabpilot.killSwitch';
 export type KillSwitchReason = 'hotkey' | 'panel' | 'resume';
 
 export interface BackgroundState {
+  /** Set while the user records a tab by hand. */
+  recording?: RecordingState;
   killSwitchActive: boolean;
   yoloMode: boolean;
   native: NativePortStatus;
@@ -64,7 +67,7 @@ export interface BackgroundRuntime {
   toggleSidePanel(): Promise<void>;
   getState(): Promise<BackgroundState>;
   /** Handle one side-panel runtime message; `undefined` when not ours. */
-  handlePanelMessage(message: unknown): Promise<unknown> | undefined;
+  handlePanelMessage(message: unknown, sender?: unknown): Promise<unknown> | undefined;
 }
 
 export interface BackgroundRuntimeOptions {
@@ -272,9 +275,19 @@ export function createBackgroundRuntime(
     }
   });
 
+  const recording = new RecordingManager({
+    chromeApi: chromeLike,
+    emit: (payload) =>
+      nativePort.sendEvent({ type: 'event', event: 'recorded_action', payload }),
+    onChange: (state) =>
+      broadcast({ type: 'tabpilot_state', payload: { recording: state ?? null } }),
+  });
+
   const getState = async (): Promise<BackgroundState> => {
     await Promise.all([identity.load(), approvals.init()]);
+    const recordingNow = await recording.current();
     return {
+      ...(recordingNow === undefined ? {} : { recording: recordingNow }),
       killSwitchActive: tools.killSwitchActive,
       yoloMode: approvals.yoloMode,
       native: nativePort.status,
@@ -286,12 +299,39 @@ export function createBackgroundRuntime(
     };
   };
 
-  const handlePanelMessage = (message: unknown): Promise<unknown> | undefined => {
+  const handlePanelMessage = (
+    message: unknown,
+    sender?: unknown,
+  ): Promise<unknown> | undefined => {
     if (!isRecord(message)) {
       return undefined;
     }
     const type = asString(message['type']);
     switch (type) {
+      case 'recorded_action': {
+        const tab = isRecord(sender) && isRecord(sender['tab']) ? sender['tab'] : {};
+        const tabId = typeof tab['id'] === 'number' ? tab['id'] : undefined;
+        return recording.record(tabId, message).then(() => ({ ok: true }));
+      }
+
+      case 'record_start':
+      case 'record_stop': {
+        // Only the side panel may do this, never a page's content script.
+        const from = isRecord(sender) ? (asString(sender['url']) ?? '') : '';
+        if (!from.startsWith('chrome-extension://')) {
+          return Promise.resolve({ ok: false, error: 'start recording from the side panel' });
+        }
+        const run = async (): Promise<unknown> => {
+          if (type === 'record_stop') return { ok: true, recording: await recording.stop() };
+          if (!nativePort.connected) throw new Error('TabPilot is not connected');
+          const active = await tabGroups.activeTabShare();
+          if (active.tabId === undefined || !/^https?:/.test(active.url ?? ''))
+            throw new Error('open a web page first');
+          return { ok: true, recording: await recording.start(active.tabId) };
+        };
+        return run().catch((cause: unknown) => ({ ok: false, error: messageOf(cause) }));
+      }
+
       case 'get_state':
         return getState().then((state) => ({ ok: true, state }));
 
@@ -539,8 +579,8 @@ export function registerBackground(
     }
   });
 
-  api.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
-    const handled = runtime.handlePanelMessage(message);
+  api.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
+    const handled = runtime.handlePanelMessage(message, sender);
     if (handled === undefined) {
       return false;
     }

@@ -157,9 +157,20 @@ export const EventMessageSchema = z.object({
     'browser_list',
     'browser_wait',
     'approval_pending',
+    'recorded_action',
   ]),
   payload: z.unknown(),
 });
+
+/** One thing the user did by hand while recording. Values are never included. */
+export const RecordedActionPayloadSchema = z.object({
+  recordingId: z.string().regex(/^rec_\d{8}_\d{6}$/),
+  tool: z.enum(['click', 'form_input', 'key', 'navigate']),
+  url: z.string().optional(),
+  target: JournalTargetSchema.optional(),
+  args: z.object({ url: z.string().optional(), direction: z.literal('back').optional() }).strict(),
+});
+export type RecordedActionPayload = z.infer<typeof RecordedActionPayloadSchema>;
 
 export const PingMessageSchema = z.object({
   type: z.literal('ping'),

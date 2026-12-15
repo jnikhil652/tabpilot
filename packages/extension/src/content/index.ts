@@ -8,7 +8,7 @@
  * page) is safe because the registration is guarded on `chrome.runtime`.
  */
 
-import { buildA11yTree, getAccessibleName, getRole } from './a11y-tree';
+import { buildA11yTree } from './a11y-tree';
 import { getRefTarget, setFormInput, type FormInputValue } from './dom-actions';
 import {
   clearFileInputMarker,
@@ -19,6 +19,7 @@ import { findElements, findExactElements, suggestTargets } from './find';
 import { extractPattern, extractTable, extractText } from './extract';
 import { AgentOverlay } from './overlay';
 import { extractPageText } from './page-text';
+import { describeElement, Recorder } from './recorder';
 import { refRegistry, type RefRegistry } from './refs';
 import {
   clearTypeTarget,
@@ -39,6 +40,16 @@ const DEFAULT_AGENT_NAME = 'TabPilot';
 const DEFAULT_AGENT_COLOR = 'blue';
 
 let overlay: AgentOverlay | null = null;
+
+let recorder: Recorder | null = null;
+
+function getRecorder(doc: Document): Recorder {
+  recorder ??= new Recorder(doc, (action) => {
+    // Sent before the page can unload. Nobody answers, so errors are expected.
+    void chrome.runtime.sendMessage({ type: 'recorded_action', ...action }).catch(() => undefined);
+  });
+  return recorder;
+}
 
 function getOverlay(): AgentOverlay {
   overlay ??= new AgentOverlay();
@@ -174,17 +185,16 @@ export function handleContentMessage(
       case 'describe_target': {
         const el = registry.resolve(requireRef(args));
         if (el === null) return { ok: false, error: 'ref not found' };
-        const role = getRole(el) ?? '';
-        const name = getAccessibleName(el);
-        const href = el.tagName === 'A' ? (el as HTMLAnchorElement).href : '';
-        return {
-          ok: true,
-          role,
-          name,
-          unique: name !== '' && findExactElements(doc, role, name, registry).length === 1,
-          ...(/^https?:/.test(href) ? { href } : {}),
-        };
+        return { ok: true, ...describeElement(el, registry) };
       }
+
+      case 'record_start':
+        getRecorder(doc).start();
+        return { ok: true };
+
+      case 'record_stop':
+        recorder?.stop();
+        return { ok: true };
 
       case 'resolve_ref': {
         const target = getRefTarget(requireRef(args), registry);

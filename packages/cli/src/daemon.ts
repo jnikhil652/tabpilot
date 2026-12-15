@@ -32,6 +32,7 @@ import {
   TOOL_INPUT_SCHEMAS,
   TOOL_NAMES,
   JournalMetaSchema,
+  RecordedActionPayloadSchema,
   type JournalMeta,
   versionMismatchHint,
 } from '@tabpilot/protocol';
@@ -1308,6 +1309,21 @@ export class TabPilotDaemon {
   }
 
   private handleEvent(raw: Record<string, unknown>): void {
+    if (raw['event'] === 'recorded_action') {
+      const parsed = RecordedActionPayloadSchema.safeParse(raw['payload']);
+      if (parsed.success) {
+        const { recordingId, ...action } = parsed.data;
+        this.journal.log({
+          ...action,
+          sessionId: recordingId,
+          agent: 'user',
+          ok: true,
+          durationMs: 0,
+          resultBytes: 0,
+        });
+      }
+      return;
+    }
     if (raw['event'] !== 'kill_switch' || !isRecord(raw['payload'])) {
       return;
     }

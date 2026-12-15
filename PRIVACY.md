@@ -12,6 +12,10 @@ agent's tab group: page text, page structure, screenshots, console messages,
 network requests, and the results of clicks and typing. Site approvals,
 settings and an optional profile name are kept in the browser's local storage.
 
+If you press **Start recording** in the side panel, the extension also notes
+which buttons, links and fields you use in that one tab until you stop. It never
+reads what you type. The tab shows a red badge while this is on.
+
 ## Where it goes
 
 The extension sends results only to the TabPilot program on your own computer,
@@ -28,6 +32,10 @@ The TabPilot developer does not receive, sell or share your data.
 
 - An activity log in `~/.tabpilot/audit`: the time, agent, action and any
   address your agent opened. Text typed into pages is left out.
+- An action journal in `~/.tabpilot/runs`: the page address and the role and
+  name of each button or field used, by your agent or by you while you record a
+  flow. Text typed into pages is left out, and secret-looking address values
+  are removed. A file is deleted after 14 days without use.
 - Flows you save, in `~/.tabpilot/flows`.
 - Files you export, such as recordings, in your downloads folder.
 

@@ -134,7 +134,8 @@ That example is the shape for “Use `jnikhil652` to test the CurMed admin”. O
 
 ## Saved flows
 
-Save a recurring browser task as a JSON flow and run it by name. TabPilot loads
+Do a task once, by agent or by hand, and TabPilot drafts a flow you can save,
+check and run by name. Typed values become inputs and are never stored. TabPilot loads
 the definition locally, resolves targets as it goes, and reports a verified
 outcome or the step that stopped the run. The agent only needs to read the
 flow's name, inputs, and description.

@@ -288,7 +288,7 @@ release: MIT `LICENSE`, README with demo GIF, CONTRIBUTING, SECURITY.md (how to 
   uncertain write. Keep receipts compact and omit sensitive input values from
   diagnostics and logs.
 
-Recording flows from browser actions, per-site skills memory, and an Edge add-ons
+Per-site skills memory and an Edge add-ons
 listing remain optional follow-ups.
 
 ---

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 /**
  * Side panel IPC matches `src/background/index.ts`:
  * get_state, resolve_approval, toggle_kill_switch, pin_session, end_session,
- * update_settings, panel_visible, share_tab, plus broadcasts tabpilot_state,
+ * update_settings, panel_visible, share_tab, record_start, record_stop, plus broadcasts tabpilot_state,
  * approval_pending and approval_resolved.
  */
 
@@ -55,7 +55,13 @@ interface ActiveTabState {
   reason?: string;
 }
 
+interface RecordingSummary {
+  id: string;
+  count: number;
+}
+
 interface PanelState {
+  recording?: RecordingSummary;
   killSwitchActive: boolean;
   yoloMode: boolean;
   native: NativeStatus;
@@ -264,6 +270,14 @@ function parseSession(value: unknown): SessionSummary | undefined {
   };
 }
 
+function parseRecording(value: unknown): RecordingSummary | undefined {
+  const id = isRecord(value) ? asString(value['id']) : undefined;
+  if (!isRecord(value) || id === undefined) {
+    return undefined;
+  }
+  return { id, count: asNumber(value['count']) ?? 0 };
+}
+
 function parseState(value: unknown): PanelState {
   if (!isRecord(value)) {
     return EMPTY_STATE;
@@ -287,7 +301,9 @@ function parseState(value: unknown): PanelState {
     : [];
   const lastError = asString(native['lastError']);
   const versionWarning = asString(native['versionWarning']);
+  const recording = parseRecording(value['recording']);
   return {
+    ...(recording === undefined ? {} : { recording }),
     killSwitchActive: asBoolean(value['killSwitchActive']) ?? false,
     yoloMode: asBoolean(value['yoloMode']) ?? false,
     native: {
@@ -377,6 +393,58 @@ function nextActivityId(): string {
   return `act_${activitySeq}`;
 }
 
+function RecordTab(props: {
+  state: PanelState;
+  last: RecordingSummary | undefined;
+  onToggle: (start: boolean) => void;
+}) {
+  const { recording, activeTab, native } = props.state;
+  const web = /^https?:/.test(activeTab.url ?? '');
+  const command =
+    props.last === undefined ? '' : `tabpilot flow draft my-flow --session ${props.last.id}`;
+  return (
+    <article class="card record-card">
+      <h3>Record a flow</h3>
+      {recording === undefined ? (
+        <p class="meta">
+          {web
+            ? 'Do the task once by hand in this tab. What you type is never saved.'
+            : 'Open a web page to record it.'}
+        </p>
+      ) : (
+        <p role="status">
+          <span class="status-dot pending" /> Recording · {recording.count}{' '}
+          {recording.count === 1 ? 'action' : 'actions'}
+        </p>
+      )}
+      <button
+        type="button"
+        class={recording === undefined ? '' : 'danger'}
+        disabled={recording === undefined && (!web || !native.connected)}
+        onClick={() => props.onToggle(recording === undefined)}
+      >
+        {recording === undefined ? 'Start recording' : 'Stop recording'}
+      </button>
+      {recording === undefined && props.last !== undefined ? (
+        props.last.count === 0 ? (
+          <p class="meta">Nothing was recorded.</p>
+        ) : (
+          <div>
+            <p class="meta">
+              Recorded {props.last.count} {props.last.count === 1 ? 'action' : 'actions'}. Ask your
+              agent to save it as a flow, or run:
+            </p>
+            <code class="mono record-command">{command}</code>
+            <button type="button" onClick={() => { void navigator.clipboard.writeText(command); }}>
+              Copy command
+            </button>
+          </div>
+        )
+      ) : null}
+    </article>
+  );
+}
+
 function ShareTab(props: { state: PanelState; onShare: (sessionId: string) => void }) {
   const active = props.state.activeTab;
   const sessions = props.state.sessions;
@@ -422,6 +490,7 @@ function ShareTab(props: { state: PanelState; onShare: (sessionId: string) => vo
 export function App() {
   const [tab, setTab] = useState<TabId>('sessions');
   const [state, setState] = useState<PanelState>(EMPTY_STATE);
+  const [lastRecording, setLastRecording] = useState<RecordingSummary>();
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [rules, setRules] = useState<OriginRule[]>([]);
   const [evalJs, setEvalJs] = useState<Record<string, boolean>>({});
@@ -448,7 +517,6 @@ export function App() {
     const response = await send({ type: 'get_state' });
     if (isRecord(response) && response['ok'] === true) {
       setState(parseState(response['state']));
-      setError('');
     }
   };
 
@@ -590,6 +658,14 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (error === '') {
+      return undefined;
+    }
+    const timer = setTimeout(() => setError(''), 8000);
+    return () => clearTimeout(timer);
+  }, [error]);
+
+  useEffect(() => {
     if (!state.identity.loaded || aliasEdited.current) {
       return;
     }
@@ -656,6 +732,16 @@ export function App() {
       origin: '',
       status: 'ok',
     });
+    void refresh();
+  };
+
+  const toggleRecording = async (start: boolean): Promise<void> => {
+    const response = await send({ type: start ? 'record_start' : 'record_stop' });
+    if (fail(response, 'Could not change the recording')) {
+      return;
+    }
+    const recording = isRecord(response) ? parseRecording(response['recording']) : undefined;
+    setLastRecording(start ? undefined : recording);
     void refresh();
   };
 
@@ -881,6 +967,7 @@ export function App() {
 
       {tab === 'sessions' ? (
         <section class="panel" role="tabpanel" id="panel-sessions" aria-labelledby="tab-sessions">
+          <RecordTab state={state} last={lastRecording} onToggle={(start) => { void toggleRecording(start); }} />
           <ShareTab state={state} onShare={(sessionId) => { void share(sessionId); }} />
           {state.sessions.length === 0 ? (
             <div class="empty-state"><div class="empty-icon" aria-hidden="true">⌘</div><strong>No active sessions</strong><p>Start one with <code>tabpilot tabs_create</code></p></div>
