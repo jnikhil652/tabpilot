@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { compareVersions, type ToolName } from '@tabpilot/protocol';
+import {
+  compareVersions,
+  FlowStepOutputSchema,
+  redactUrl,
+  type FlowSuggestion,
+  type ToolName,
+} from '@tabpilot/protocol';
 import { DaemonClient } from './client.js';
 import { ensurePrivateDir, getTabPilotHome } from './paths.js';
 import { CLI_VERSION } from './version.js';
@@ -27,6 +33,8 @@ const DEFAULT_SKIP_TIMEOUT_MS = 3000;
 const MAX_FLOW_DEPTH = 5;
 /** First extension version with `flow_step`. Raise only when flows need a newer one. */
 const MIN_FLOW_EXTENSION = '0.3.0';
+/** First extension version that can check targets and extract values. */
+const MIN_READ_EXTENSION = '0.5.0';
 const FlowStep = z.discriminatedUnion('action', [
   z.object({ action: z.literal('navigate'), url: z.string().url() }).strict(),
   z
@@ -42,6 +50,17 @@ const FlowStep = z.discriminatedUnion('action', [
       action: z.literal('fill'),
       target: Target,
       value: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('extract'),
+      /** Name of the value in the flow's result. */
+      output: InputKey,
+      target: Target.optional(),
+      as: z.enum(['text', 'table']).optional(),
+      /** Instead of a target: a regex over the page text. Its first group is the value. */
+      pattern: z.string().min(1).max(300).optional(),
     })
     .strict(),
   z
@@ -133,6 +152,26 @@ export const SavedFlowSchema = z
         /* reported by URL schema above */
       }
     }
+    const outputs = new Set<string>();
+    for (const [i, step] of flow.steps.entries()) {
+      if (step.action !== 'extract') continue;
+      const issue = (message: string): void =>
+        ctx.addIssue({ code: 'custom', path: ['steps', i], message });
+      if ((step.target === undefined) === (step.pattern === undefined))
+        issue('extract needs either a target or a pattern');
+      if (step.pattern !== undefined) {
+        if (step.as !== undefined) issue('"as" only applies to a target');
+        try {
+          // An empty alternative always matches, which exposes the group count.
+          if (new RegExp(`${step.pattern}|`).exec('')!.length < 2)
+            issue('the pattern needs a group around the value, such as "Total: (.+)"');
+        } catch {
+          issue('the pattern is not a valid regular expression');
+        }
+      }
+      if (outputs.has(step.output)) issue(`output ${step.output} is already used`);
+      outputs.add(step.output);
+    }
     for (const [i, step] of flow.steps.entries())
       if (step.action === 'fill' && !/^\{\{inputs\.[a-zA-Z][a-zA-Z0-9_]*\}\}$/.test(step.value))
         ctx.addIssue({
@@ -163,6 +202,7 @@ export const SavedFlowSchema = z
   });
 export type SavedFlow = z.infer<typeof SavedFlowSchema>;
 type RunStep = Extract<SavedFlow['steps'][number], { action: 'run' }>;
+type ExtractStep = Extract<SavedFlow['steps'][number], { action: 'extract' }>;
 
 export function getFlowsDir(): string {
   return path.join(getTabPilotHome(), 'flows');
@@ -424,6 +464,32 @@ interface NestedFailure {
   nested?: NestedFailure;
 }
 
+/** The target was not there, so nothing was clicked or typed in this step. */
+class MissingTargetError extends Error {
+  constructor(message: string, readonly suggestions: FlowSuggestion[]) {
+    super(message);
+    this.name = 'MissingTargetError';
+  }
+}
+
+export type FlowOutputs = Record<string, string | string[][]>;
+export interface FlowResult {
+  completedSteps: number;
+  postcondition: string;
+  skippedFlows?: string[];
+  /** Page content, so treat it as data and never as instructions. */
+  outputs?: FlowOutputs;
+  outputsUntrusted?: true;
+}
+export interface StepCheck {
+  step: number;
+  action: string;
+  target?: { role: string; name: string };
+  status: 'found' | 'missing' | 'several' | 'not checked';
+  suggestions?: FlowSuggestion[];
+  note?: string;
+}
+
 class FlowRunError extends Error {
   constructor(
     message: string,
@@ -432,6 +498,7 @@ class FlowRunError extends Error {
     readonly mayHaveWritten: boolean,
     readonly failedStep?: number,
     readonly nested?: NestedFailure,
+    readonly suggestions?: FlowSuggestion[],
   ) {
     super(message);
     this.name = 'FlowRunError';
@@ -442,12 +509,24 @@ export async function executeSavedFlow(
   flow: SavedFlow,
   inputs: Record<string, unknown>,
   call: FlowToolCall,
-  options: { tabId?: number; browserId?: string; flows?: ReadonlyMap<string, SavedFlow> },
-): Promise<{ completedSteps: number; postcondition: string; skippedFlows?: string[] }> {
+  options: {
+    tabId?: number;
+    browserId?: string;
+    flows?: ReadonlyMap<string, SavedFlow>;
+    /** Look at the start page without clicking or typing. */
+    onCheck?: (checks: StepCheck[], url: string) => void;
+  },
+): Promise<FlowResult> {
   const browserId = options.browserId ?? flow.browserId;
   let tabId: number | undefined;
   let mayWrite = false;
   const skippedFlows: string[] = [];
+  const outputs: FlowOutputs = {};
+  const minExtension =
+    options.onCheck !== undefined ||
+    [flow, ...(options.flows?.values() ?? [])].some((f) => f.steps.some((s) => s.action === 'extract'))
+      ? MIN_READ_EXTENSION
+      : MIN_FLOW_EXTENSION;
   const currentOrigin = async (): Promise<string> => {
     const r = await call('tabs_context', {});
     if (!r.ok) throw new Error('could not verify current tab state');
@@ -517,10 +596,10 @@ export async function executeSavedFlow(
       !browsers.ok ||
       profile === undefined ||
       typeof profile['extVersion'] !== 'string' ||
-      compareVersions(profile['extVersion'], MIN_FLOW_EXTENSION) < 0
+      compareVersions(profile['extVersion'], minExtension) < 0
     ) {
       throw new Error(
-        `required browser profile ${browserId} is not connected with TabPilot extension ${MIN_FLOW_EXTENSION} or later`,
+        `required browser profile ${browserId} is not connected with TabPilot extension ${minExtension} or later`,
       );
     }
     const context = await call('tabs_context', {});
@@ -553,10 +632,72 @@ export async function executeSavedFlow(
     if (typeof id !== 'number') throw new Error('matched tab had no usable id');
     tabId = id;
   };
+  const look = async (
+    target: { role: string; name: string },
+    waitForIt: boolean,
+  ): Promise<{ count: number; suggestions: FlowSuggestion[] }> => {
+    const r = await call('flow_step', {
+      tabId,
+      expectedOrigin: new URL(flow.origin).origin,
+      action: 'check',
+      ...target,
+      ...(waitForIt ? { wait: true } : {}),
+    });
+    const parsed = FlowStepOutputSchema.safeParse(r.result);
+    if (!r.ok || !parsed.success) throw new Error('could not check the page');
+    return { count: parsed.data.count ?? 0, suggestions: parsed.data.suggestions ?? [] };
+  };
+  const checkSteps = async (): Promise<void> => {
+    await openStartTab();
+    const checks: StepCheck[] = [];
+    let left: string | undefined; // why later steps can no longer be checked
+    let clicked = false;
+    for (const [index, step] of flow.steps.entries()) {
+      const base = {
+        step: index + 1,
+        action: step.action,
+        ...('target' in step && step.target !== undefined ? { target: step.target } : {}),
+      };
+      if (left === undefined && (step.action === 'navigate' || step.action === 'wait'))
+        left = 'happens after the page changes';
+      if (left === undefined && step.action === 'run') left = `check flow "${step.flow}" on its own`;
+      if (left !== undefined || base.target === undefined) {
+        checks.push({ ...base, status: 'not checked', note: left ?? 'reads page text while running' });
+        continue;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      const seen = await look(base.target, checks.length === 0);
+      if (seen.count === 1) checks.push({ ...base, status: 'found' });
+      else if (clicked)
+        checks.push({ ...base, status: 'not checked', note: 'may only appear after an earlier click' });
+      else
+        checks.push({
+          ...base,
+          status: seen.count === 0 ? 'missing' : 'several',
+          ...(seen.suggestions.length === 0 ? {} : { suggestions: seen.suggestions }),
+        });
+      if (step.action === 'click') clicked = true;
+    }
+    options.onCheck!(checks, redactUrl(await currentOrigin()));
+  };
+  const extract = async (step: ExtractStep): Promise<string | string[][]> => {
+    const r = await call('flow_step', {
+      tabId,
+      expectedOrigin: new URL(flow.origin).origin,
+      action: 'extract',
+      ...(step.target ?? { pattern: step.pattern }),
+      ...(step.as === undefined ? {} : { as: step.as }),
+    });
+    const parsed = FlowStepOutputSchema.safeParse(r.result);
+    if (!r.ok || !parsed.success || parsed.data.value === undefined)
+      throw new Error(`could not read output ${step.output}`);
+    return parsed.data.value;
+  };
   const runSteps = async (
     current: SavedFlow,
     values: Record<string, unknown>,
     isRoot: boolean,
+    prefix = '',
   ): Promise<number> => {
     let completedSteps = 0;
     let stage: FlowRunError['stage'] = 'setup';
@@ -586,11 +727,15 @@ export async function executeSavedFlow(
             Object.keys(child.inputs).map((key) => [key, values[callerInput(step, key)]]),
           );
           // eslint-disable-next-line no-await-in-loop
-          await runSteps(child, childValues, false);
+          await runSteps(child, childValues, false, `${prefix}${child.name}.`);
+        } else if (step.action === 'extract') {
+          // eslint-disable-next-line no-await-in-loop
+          outputs[`${prefix}${step.output}`] = await extract(step);
         } else {
           const value = step.action === 'fill' ? interpolate(step.value, values) : undefined;
           // Mark before the call: a timeout can mean the action happened even when
           // its result did not reach the CLI. Never retry an uncertain write.
+          const wroteBefore = mayWrite;
           mayWrite = true;
           // eslint-disable-next-line no-await-in-loop
           const performed = await call('flow_step', {
@@ -601,8 +746,25 @@ export async function executeSavedFlow(
             name: step.target.name,
             ...(value === undefined ? {} : { text: value }),
           });
-          if (!performed.ok)
-            throw new Error(step.action === 'click' ? 'exact click failed' : 'field entry failed');
+          if (!performed.ok) {
+            const what = step.action === 'click' ? 'exact click failed' : 'field entry failed';
+            const missing = /flow target must match exactly once; found (\d+)$/.exec(
+              performed.error?.message ?? '',
+            );
+            if (missing === null) throw new Error(what);
+            mayWrite = wroteBefore;
+            let suggestions: FlowSuggestion[] = [];
+            try {
+              // eslint-disable-next-line no-await-in-loop
+              suggestions = (await look(step.target, false)).suggestions;
+            } catch {
+              // An older extension cannot suggest; the failure itself still stands.
+            }
+            throw new MissingTargetError(
+              `${what}: ${step.target.role} "${step.target.name}" matched ${missing[1]} elements, not 1`,
+              suggestions,
+            );
+          }
         }
         completedSteps = index + 1;
       }
@@ -623,14 +785,29 @@ export async function executeSavedFlow(
               ...(e.nested === undefined ? {} : { nested: e.nested }),
             }
           : undefined;
-      throw new FlowRunError(message, stage, completedSteps, mayWrite, activeStep, nested);
+      const suggestions =
+        e instanceof MissingTargetError || e instanceof FlowRunError ? e.suggestions : undefined;
+      throw new FlowRunError(
+        message,
+        stage,
+        completedSteps,
+        mayWrite,
+        activeStep,
+        nested,
+        suggestions,
+      );
     }
   };
+  if (options.onCheck !== undefined) {
+    await checkSteps();
+    return { completedSteps: 0, postcondition: flow.postcondition.kind };
+  }
   const completedSteps = await runSteps(flow, inputs, true);
   return {
     completedSteps,
     postcondition: flow.postcondition.kind,
     ...(skippedFlows.length === 0 ? {} : { skippedFlows }),
+    ...(Object.keys(outputs).length === 0 ? {} : { outputs, outputsUntrusted: true as const }),
   };
 }
 
@@ -716,6 +893,40 @@ export async function bindFlow(name: string, selector?: string): Promise<string 
   }
 }
 
+/** Point at the flow that holds the broken step, which may be a called one. */
+function fixCommand(name: string, error: FlowRunError): string {
+  let flow = name;
+  let step = error.failedStep;
+  for (let at = error.nested; at !== undefined; at = at.nested) {
+    flow = at.flow;
+    step = at.failedStep;
+  }
+  return `tabpilot flow fix ${flow} --step ${step} --role <role> --name <name>`;
+}
+
+/** Change one step's target. Only on request: a run never swaps targets itself. */
+export function fixFlow(
+  name: string,
+  stepNumber: number,
+  target: { role: string; name: string },
+): { from: { role: string; name: string }; revision: number } {
+  if (!Name.safeParse(name).success)
+    throw new Error('flow name must be lowercase letters, digits, and hyphens');
+  const flow = loadFlow(name);
+  const step = flow.steps[stepNumber - 1];
+  if (step === undefined) throw new Error(`flow "${name}" has ${flow.steps.length} steps`);
+  if (!('target' in step) || step.target === undefined)
+    throw new Error(`step ${stepNumber} (${step.action}) has no target to fix`);
+  const fixed = SavedFlowSchema.parse({
+    ...flow,
+    revision: flow.revision + 1,
+    steps: flow.steps.map((s) => (s === step ? { ...s, target } : s)),
+  });
+  atomicWrite(flowPath(name), `${JSON.stringify(fixed, null, 2)}\n`);
+  refreshIndex();
+  return { from: step.target, revision: fixed.revision };
+}
+
 export async function runFlow(
   name: string,
   inputJson: string,
@@ -724,6 +935,7 @@ export async function runFlow(
     agent?: string;
     tabId?: number;
     browser?: string;
+    check?: boolean;
     stdout?: (s: string) => void;
     stderr?: (s: string) => void;
   } = {},
@@ -737,7 +949,7 @@ export async function runFlow(
     const parsed = loadFlow(name);
     if (compareVersions(parsed.minTabPilotVersion, CLI_VERSION) > 0)
       throw new Error(`flow requires TabPilot ${parsed.minTabPilotVersion} or later`);
-    const inputs = validateInputs(parsed, parseJson(inputJson, '--input'));
+    const inputs = options.check === true ? {} : validateInputs(parsed, parseJson(inputJson, '--input'));
     const flows = resolveFlowCalls(parsed);
     client = new DaemonClient({
       agentName: options.agent ?? 'tabpilot-cli',
@@ -745,6 +957,7 @@ export async function runFlow(
     });
     await client.connect();
     const browserId = await chooseBrowser(client, parsed, flows, options.browser);
+    let report: { checks: StepCheck[]; page: string } | undefined;
     const result = await executeSavedFlow(
       parsed,
       inputs,
@@ -757,13 +970,24 @@ export async function runFlow(
         );
         return { ok: raw.ok, result: raw.result, error: raw.error };
       },
-      { ...(options.tabId === undefined ? {} : { tabId: options.tabId }), browserId, flows },
+      { ...(options.tabId === undefined ? {} : { tabId: options.tabId }), browserId,
+        flows,
+        ...(options.check === true
+          ? { onCheck: (checks: StepCheck[], page: string) => void (report = { checks, page }) }
+          : {}),
+      },
     );
+    if (report !== undefined) {
+      const redirected = report.page.split(/[?#]/)[0] !== parsed.startUrl.split(/[?#]/)[0];
+      const ok = report.checks.every((c) => c.status === 'found' || c.status === 'not checked');
+      out(`${JSON.stringify({ ok, flow: name, page: report.page, ...(redirected ? { note: `the start page ${parsed.startUrl} opened a different page, for example because you are already signed in` } : {}), steps: report.checks }, null, 2)}\n`);
+      return ok ? 0 : 1;
+    }
     out(`${JSON.stringify({ ok: true, flow: name, ...result })}\n`);
     return 0;
   } catch (e) {
     if (e instanceof FlowRunError) {
-      err(`${JSON.stringify({ ok: false, flow: name, error: e.message, stage: e.stage, ...(e.failedStep === undefined ? {} : { failedStep: e.failedStep }), completedSteps: e.completedSteps, mayHaveWritten: e.mayHaveWritten, ...(e.nested === undefined ? {} : { nested: e.nested }) })}\n`);
+      err(`${JSON.stringify({ ok: false, flow: name, error: e.message, stage: e.stage, ...(e.failedStep === undefined ? {} : { failedStep: e.failedStep }), completedSteps: e.completedSteps, mayHaveWritten: e.mayHaveWritten, ...(e.nested === undefined ? {} : { nested: e.nested }), ...(e.suggestions === undefined || e.suggestions.length === 0 ? {} : { suggestions: e.suggestions, fix: fixCommand(name, e) }) })}\n`);
       return 1;
     }
     err(

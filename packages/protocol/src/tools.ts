@@ -622,10 +622,35 @@ export const FlowStepInputSchema = z.discriminatedUnion('action', [
     name: z.string().min(1),
     text: z.string(),
   }).strict(),
+  /** Look only: is the target there once? If not, what is close to it? */
+  z.object({
+    tabId: z.number().int().nonnegative(),
+    expectedOrigin: z.string().url(),
+    action: z.literal('check'),
+    role: z.string().min(1),
+    name: z.string().min(1),
+    /** Give a loading page time to show the target. */
+    wait: z.boolean().optional(),
+  }).strict(),
+  /** Read only: the text or table of one element, or the first group of a pattern. */
+  z.object({
+    tabId: z.number().int().nonnegative(),
+    expectedOrigin: z.string().url(),
+    action: z.literal('extract'),
+    role: z.string().min(1).optional(),
+    name: z.string().min(1).optional(),
+    as: z.enum(['text', 'table']).optional(),
+    pattern: z.string().min(1).max(300).optional(),
+  }).strict(),
 ]);
+export const FlowSuggestionSchema = z.object({ role: z.string(), name: z.string() });
+export type FlowSuggestion = z.infer<typeof FlowSuggestionSchema>;
 export const FlowStepOutputSchema = z.object({
   performed: z.literal(true),
-  action: z.enum(['click', 'fill']),
+  action: z.enum(['click', 'fill', 'check', 'extract']),
+  count: z.number().int().nonnegative().optional(),
+  suggestions: z.array(FlowSuggestionSchema).max(3).optional(),
+  value: z.union([z.string(), z.array(z.array(z.string()))]).optional(),
 });
 
 export const TOOL_INPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
@@ -732,7 +757,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
     'Pin the session to a browser profile, waiting for that profile to connect if needed. With no id or alias, wait for a new profile.',
   dialog: 'Read, accept, or dismiss a JavaScript dialog.',
   fetch_handle: 'Fetch a large result previously stored by the daemon.',
-  flow_step: 'Run a saved-flow click or fill with exact targeting and an expected-origin guard.',
+  flow_step:
+    'Run one saved-flow step (click, fill, check or extract) with exact targeting and an expected-origin guard.',
 };
 
 /**

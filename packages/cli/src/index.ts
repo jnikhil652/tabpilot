@@ -31,7 +31,7 @@ import {
 import { buildDraft, finishDraft, isDraft } from './flow-draft.js';
 import { readSessionRun } from './journal.js';
 import { runMcpServer } from './mcp.js';
-import { bindFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
+import { bindFlow, fixFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
 
 export * from './paths.js';
@@ -62,6 +62,8 @@ Usage:
   tabpilot flow draft <name> --session <name>   draft a flow from what a session did
   tabpilot flow save <file>     validate and install one flow or finished draft
   tabpilot flow run <name> --input <json> [--tab-id <id>]
+  tabpilot flow check <name>    look for the targets on the start page; clicks nothing
+  tabpilot flow fix <name> --step <n> --role <role> --name <name>   change one target
   tabpilot flow bind <name> --browser <alias|id> | --clear
   tabpilot flow remove <name>   remove a flow and refresh the index
   tabpilot daemon               run the local broker in the foreground
@@ -268,7 +270,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const args = rest.slice(1);
       if (subcommand === 'help' || subcommand === undefined || wantsHelp(args)) {
         process.stdout.write(
-          'Usage: tabpilot flow list | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
+          'Usage: tabpilot flow list | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | check <name> [--session <name>] [--browser <alias|browserId>] | fix <name> --step <n> --role <role> --name <name> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
         );
         return 0;
       }
@@ -343,9 +345,31 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           );
           return 0;
         }
-        if (subcommand === 'run') {
+        if (subcommand === 'fix') {
+          const [name, ...flags] = args;
+          const given = new Map<string, string>();
+          for (let i = 0; i < flags.length; i += 2) {
+            const value = flags[i + 1];
+            if (!['--step', '--role', '--name'].includes(flags[i]!) || value === undefined)
+              throw new Error(`invalid flow fix option ${flags[i]}`);
+            given.set(flags[i]!, value);
+          }
+          const step = Number(given.get('--step'));
+          const role = given.get('--role');
+          const label = given.get('--name');
+          if (name === undefined || !Number.isSafeInteger(step) || step < 1 || role === undefined || label === undefined)
+            throw new Error('usage: tabpilot flow fix <flow> --step <n> --role <role> --name <name>');
+          const fixed = fixFlow(name, step, { role, name: label });
+          process.stdout.write(
+            `${JSON.stringify({ ok: true, flow: name, step, from: fixed.from, to: { role, name: label }, revision: fixed.revision })}\n`,
+          );
+          return 0;
+        }
+        if (subcommand === 'run' || subcommand === 'check') {
+          const check = subcommand === 'check';
           const name = args[0];
-          if (name === undefined) throw new Error('usage: tabpilot flow run <name> --input <json>');
+          if (name === undefined)
+            throw new Error(`usage: tabpilot flow ${subcommand} <name>${check ? '' : ' --input <json>'}`);
           let input: string | undefined;
           let session: string | undefined;
           let agent: string | undefined;
@@ -358,7 +382,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
               throw new Error(`invalid flow run option ${flag ?? ''}`);
             }
             i += 1;
-            if (flag === '--input') input = value;
+            if (flag === '--input' && !check) input = value;
             else if (flag === '--session') session = value;
             else if (flag === '--agent') agent = value;
             else if (flag === '--browser') browser = value;
@@ -367,10 +391,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
               if (!Number.isSafeInteger(tabId) || tabId < 0) {
                 throw new Error('--tab-id must be a non-negative integer');
               }
-            } else throw new Error(`unknown flow run option ${flag}`);
+            } else throw new Error(`unknown flow ${subcommand} option ${flag}`);
           }
-          if (input === undefined) throw new Error('flow run requires --input <json>');
-          return runFlow(name, input, {
+          if (input === undefined && !check) throw new Error('flow run requires --input <json>');
+          return runFlow(name, input ?? '{}', {
+            ...(check ? { check } : {}),
             ...(session ? { session } : {}),
             ...(agent ? { agent } : {}),
             ...(browser ? { browser } : {}),

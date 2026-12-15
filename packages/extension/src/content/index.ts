@@ -15,7 +15,8 @@ import {
   markFileInput,
   resolveFileInput,
 } from './file-input';
-import { findElements, findExactElements } from './find';
+import { findElements, findExactElements, suggestTargets } from './find';
+import { extractPattern, extractTable, extractText } from './extract';
 import { AgentOverlay } from './overlay';
 import { extractPageText } from './page-text';
 import { refRegistry, type RefRegistry } from './refs';
@@ -133,6 +134,33 @@ export function handleContentMessage(
         }
         const matches = findExactElements(doc, role, name, registry);
         return { ok: true, count: matches.length, matches: matches.slice(0, 2) };
+      }
+
+      case 'suggest_targets':
+        return {
+          ok: true,
+          suggestions: suggestTargets(
+            doc,
+            asString(args['role']) ?? '',
+            asString(args['name']) ?? '',
+            registry,
+          ),
+        };
+
+      case 'extract': {
+        const pattern = asString(args['pattern']);
+        if (pattern !== undefined) {
+          const { text } = extractPageText(doc, { maxChars: 200_000 });
+          const value = extractPattern(text, pattern);
+          return { ok: true, count: value === undefined ? 0 : 1, value };
+        }
+        const el = registry.resolve(requireRef(args));
+        if (el === null) return { ok: false, error: 'ref not found' };
+        return {
+          ok: true,
+          count: 1,
+          value: args['as'] === 'table' ? extractTable(el) : extractText(el),
+        };
       }
 
       case 'get_page_text': {

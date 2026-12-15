@@ -2017,13 +2017,18 @@ export class ToolDispatcher {
     const action = asString(args['action']);
     const role = asString(args['role']);
     const name = asString(args['name']);
+    const pattern = asString(args['pattern']);
+    const reads = action === 'check' || action === 'extract';
     if (
       expectedOrigin === undefined ||
-      role === undefined ||
-      name === undefined ||
-      (action !== 'click' && action !== 'fill')
+      (action !== 'click' && action !== 'fill' && !reads) ||
+      (action === 'extract' && pattern !== undefined
+        ? role !== undefined || name !== undefined
+        : role === undefined || name === undefined)
     ) {
-      throw invalidArgs('flow_step requires action, expectedOrigin, role, and name');
+      throw invalidArgs(
+        'flow_step requires action, expectedOrigin, role, and name; extract can take a pattern instead',
+      );
     }
     let canonicalOrigin: string;
     try {
@@ -2042,10 +2047,40 @@ export class ToolDispatcher {
     await this.#gateOrigin(
       context,
       tabId,
-      action === 'click' ? 'click' : 'form_input',
+      action === 'click' ? 'click' : reads ? 'find' : 'form_input',
       canonicalOrigin,
     );
-    const exact = await this.#findFlowTarget(tabId, canonicalOrigin, role, name);
+    if (pattern !== undefined) {
+      const found = await this.#pollFlowPage(tabId, canonicalOrigin, 'extract', { pattern });
+      if (found['count'] !== 1) throw invalidArgs('flow pattern was not found on the page');
+      return {
+        result: { performed: true, action, value: found['value'] },
+        untrusted: true,
+      };
+    }
+    if (role === undefined || name === undefined) throw invalidArgs('role and name are required');
+    const exact = await this.#pollFlowPage(
+      tabId,
+      canonicalOrigin,
+      'find_exact',
+      { role, name },
+      action === 'check' && args['wait'] !== true ? 0 : FLOW_TARGET_WAIT_MS,
+    );
+    if (action === 'check') {
+      const hints =
+        exact['count'] === 1
+          ? {}
+          : await this.#content(tabId, 'suggest_targets', { role, name });
+      return {
+        result: {
+          performed: true,
+          action,
+          count: exact['count'],
+          ...(Array.isArray(hints['suggestions']) ? { suggestions: hints['suggestions'] } : {}),
+        },
+        untrusted: true,
+      };
+    }
     if (exact['count'] !== 1 || !Array.isArray(exact['matches'])) {
       const count = typeof exact['count'] === 'number' ? exact['count'] : 0;
       throw invalidArgs(`flow target must match exactly once; found ${count}`);
@@ -2055,6 +2090,10 @@ export class ToolDispatcher {
     if (ref === undefined) throw invalidArgs('flow target did not resolve to a fresh page reference');
     await this.#assertTabOrigin(tabId, canonicalOrigin);
 
+    if (action === 'extract') {
+      const read = await this.#content(tabId, 'extract', { ref, as: args['as'] });
+      return { result: { performed: true, action, value: read['value'] }, untrusted: true };
+    }
     if (action === 'click') {
       await this.#pointer('click', { tabId, ref }, context, {
         expectedOrigin: canonicalOrigin,
@@ -2074,18 +2113,19 @@ export class ToolDispatcher {
    * again for a short time. Nothing has been clicked or typed yet, so this
    * cannot repeat an action. Two or more matches stop at once.
    */
-  async #findFlowTarget(
+  async #pollFlowPage(
     tabId: number,
     origin: string,
-    role: string,
-    name: string,
+    type: 'find_exact' | 'extract',
+    args: Record<string, unknown>,
+    waitMs = FLOW_TARGET_WAIT_MS,
   ): Promise<Record<string, unknown>> {
-    const deadline = this.#now() + FLOW_TARGET_WAIT_MS;
+    const deadline = this.#now() + waitMs;
     for (;;) {
       let found: Record<string, unknown> | undefined;
       let failure: unknown;
       try {
-        found = await this.#content(tabId, 'find_exact', { role, name });
+        found = await this.#content(tabId, type, args);
       } catch (cause) {
         failure = cause; // The content script is away while a page loads.
       }

@@ -71,7 +71,8 @@ export function buildDraft(
   const steps: Step[] = [];
   const inputs: SavedFlow['inputs'] = {};
   const fields = new Map<string, string>();
-  const actions = entries.filter((e) => e.ok && e.surface === 'browser' && ACTIONS.has(e.tool));
+  const actions = entries.filter((e) => e.ok && e.surface === 'browser' && ACTIONS.has(e.tool) &&
+    !(e.tool === 'flow_step' && ['check', 'extract'].includes(String(e.args['action']))));
 
   const first = actions[0];
   const requested = first?.tool === 'navigate' ? first.args['url'] : undefined;

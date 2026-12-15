@@ -294,6 +294,9 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
       role: flag('role', 'string'),
       name: flag('name', 'string'),
       text: flag('text', 'string'),
+      as: flag('as', 'string'),
+      pattern: flag('pattern', 'string'),
+      wait: flag('wait', 'boolean'),
     },
   },
 };

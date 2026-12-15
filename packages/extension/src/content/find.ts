@@ -692,6 +692,41 @@ export function findElements(
 }
 
 /** Return every exact accessible role/name match without fuzzy ranking or limits. */
+/** Up to three elements a flow could use instead of a target that is gone. */
+export function suggestTargets(
+  root: Document,
+  role: string,
+  name: string,
+  registry: RefRegistry = refRegistry,
+): { role: string; name: string }[] {
+  const wanted = normalize(role);
+  const usable = (match: { role: string; name: string }): boolean =>
+    match.role !== '' &&
+    match.name !== '' &&
+    match.name.length <= 160 &&
+    findExactElements(root, match.role, match.name, registry).length === 1;
+  const ranked = findElements(root, name, { limit: 20, registry });
+  const similar = [
+    ...ranked.filter((match) => normalize(match.role) === wanted),
+    ...ranked.filter((match) => normalize(match.role) !== wanted && match.score >= EXACT_NAME_BONUS),
+  ].filter(usable);
+  // A full rename shares no words. Offer the same kind of element only when
+  // there are few enough for that to mean something.
+  const sameRole = [...collectElements(root)]
+    .filter((el) => el.ownerDocument === root && normalize(getRole(el) ?? '') === wanted)
+    .slice(0, 4)
+    .map((el) => ({ role: getRole(el) ?? '', name: getAccessibleName(el) }));
+  const others = sameRole.length <= 3 ? sameRole.filter(usable) : [];
+  const seen = new Set<string>();
+  return [...similar, ...others]
+    .filter((match) => {
+      const key = `${match.role}|${normalize(match.name)}`;
+      return seen.has(key) ? false : (seen.add(key), true);
+    })
+    .slice(0, 3)
+    .map((match) => ({ role: match.role, name: match.name }));
+}
+
 export function findExactElements(
   root: Document,
   role: string,
