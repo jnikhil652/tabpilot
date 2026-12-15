@@ -151,6 +151,12 @@ const ROLE_WORDS: Readonly<Record<string, readonly string[]>> = {
   title: ['heading'],
 };
 
+/**
+ * Role words that are also common labels. In "title field" the last word is the
+ * role and "title" is the name.
+ */
+const LABEL_LIKE_ROLES = new Set(['title', 'image', 'link', 'icon', 'tab', 'heading']);
+
 const SYNONYM_GROUPS: readonly (readonly string[])[] = [
   ['search', 'find', 'query'],
   ['login', 'sign in', 'log in'],
@@ -275,7 +281,8 @@ function parseQuery(query: string): ParsedQuery {
   const positions = new Set<string>();
   const contentTokens: string[] = [];
 
-  for (const token of absorbPhrases(tokensOf(query.replace(/#\d+/g, ' ')))) {
+  const tokens = absorbPhrases(tokensOf(query.replace(/#\d+/g, ' ')));
+  for (const [position, token] of tokens.entries()) {
     const asOrdinal = ordinalFromToken(token);
     if (asOrdinal !== null) {
       if (ordinal === null) {
@@ -291,7 +298,10 @@ function parseQuery(query: string): ParsedQuery {
       continue;
     }
     const mapped = ROLE_WORDS[token];
-    if (mapped !== undefined) {
+    const labelsNextRole =
+      LABEL_LIKE_ROLES.has(token) &&
+      tokens.slice(position + 1).some((later) => ROLE_WORDS[later] !== undefined);
+    if (mapped !== undefined && !labelsNextRole) {
       for (const role of mapped) {
         roles.add(role);
       }
@@ -643,6 +653,10 @@ export function findElements(
     };
 
     let score = scoreCandidate(parsed, fields);
+    // A query made only of role words, such as "Title", can also be a label.
+    if (parsed.contentTokens.length === 0 && fields.name === parsed.normalizedQuery) {
+      score = Math.max(score, EXACT_NAME_BONUS);
+    }
     if (score === 0) {
       continue;
     }

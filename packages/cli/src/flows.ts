@@ -346,9 +346,13 @@ export function listFlows(): SavedFlow[] {
   refreshIndex(flows);
   return flows;
 }
-export function saveFlow(source: string): SavedFlow {
+export function saveFlow(
+  source: string,
+  fromDraft?: (draft: unknown) => SavedFlow,
+): SavedFlow {
   const raw = fs.readFileSync(path.resolve(source), 'utf8');
-  const result = SavedFlowSchema.safeParse(parseJson(raw, source));
+  const value = parseJson(raw, source);
+  const result = SavedFlowSchema.safeParse(fromDraft === undefined ? value : fromDraft(value));
   if (!result.success)
     throw new Error(
       `invalid flow: ${result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,

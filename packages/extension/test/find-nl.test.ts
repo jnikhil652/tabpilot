@@ -299,3 +299,13 @@ describe('findElements natural language', () => {
     expect(matchesFor('blue')).toEqual([]);
   });
 });
+
+describe('labels that are also role words', () => {
+  it('finds a field named Title and still treats title as a heading', () => {
+    document.body.innerHTML =
+      '<h1 id="head">Notes</h1><label>Email <input id="email"></label><label>Title <input id="title-field"></label>';
+    expect(idsFor('Title')[0]).toBe('title-field');
+    expect(idsFor('title')).toContain('head');
+    expect(idsFor('title field')[0]).toBe('title-field');
+  });
+});

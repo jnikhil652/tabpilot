@@ -85,11 +85,40 @@ export const ToolCallMessageSchema = ToolCallMessageBaseSchema.superRefine(
   validateToolCallArgs,
 );
 
+/** What an action touched, in terms that still mean something later. */
+export const JournalTargetSchema = z.object({
+  role: z.string(),
+  name: z.string(),
+  /** True when no other element on the page has this role and name. */
+  unique: z.boolean(),
+  /** Link address, for links only. */
+  href: z.string().optional(),
+});
+export type JournalTarget = z.infer<typeof JournalTargetSchema>;
+
+/** Sent by the extension, kept by the daemon, never passed on to the agent. */
+export const JournalMetaSchema = z.object({
+  url: z.string().optional(),
+  target: JournalTargetSchema.optional(),
+  /** One entry per step of a batch. */
+  steps: z
+    .array(
+      z.object({
+        ok: z.boolean(),
+        url: z.string().optional(),
+        target: JournalTargetSchema.optional(),
+      }),
+    )
+    .optional(),
+});
+export type JournalMeta = z.infer<typeof JournalMetaSchema>;
+
 export const ToolResultMetaSchema = z.object({
   untrusted: z.boolean().optional(),
   handle: z.string().optional(),
   truncated: z.boolean().optional(),
   durationMs: z.number().nonnegative().optional(),
+  journal: JournalMetaSchema.optional(),
 });
 
 export const ToolResultMessageSchema = z.object({

@@ -43,6 +43,11 @@ export function getPayloadsDir(): string {
   return path.join(getTabPilotHome(), 'payloads');
 }
 
+/** Directory with one `<sessionId>.jsonl` action journal per session. */
+export function getRunsDir(): string {
+  return path.join(getTabPilotHome(), 'runs');
+}
+
 /** User configuration file (blocklists, approval grants, preferences). */
 export function getConfigPath(): string {
   return path.join(getTabPilotHome(), 'config.json');

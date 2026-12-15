@@ -214,6 +214,38 @@ function redactDeep(value: unknown): unknown {
   return value;
 }
 
+const SENSITIVE_PARAM =
+  /token|secret|passw|pwd|auth|session|sid|signature|^sig$|key|code|jwt|otp|nonce|credential/i;
+
+/** Remove sign-in details and secret-looking query and fragment values from a URL. */
+export function redactUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return url;
+  }
+  let changed = false;
+  if (parsed.username !== '' || parsed.password !== '') {
+    parsed.username = '';
+    parsed.password = '';
+    changed = true;
+  }
+  for (const key of new Set(parsed.searchParams.keys())) {
+    if (SENSITIVE_PARAM.test(key)) {
+      parsed.searchParams.set(key, 'redacted');
+      changed = true;
+    }
+  }
+  // OAuth puts tokens in the fragment as key=value pairs.
+  const fragment = new URLSearchParams(parsed.hash.replace(/^#[^=]*\?/, '').replace(/^#/, ''));
+  if (parsed.hash.includes('=') && [...fragment.keys()].some((key) => SENSITIVE_PARAM.test(key))) {
+    parsed.hash = 'redacted';
+    changed = true;
+  }
+  return changed ? parsed.href : url;
+}
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -258,6 +290,7 @@ export function redactSensitiveArgs(
   args: Record<string, unknown>,
 ): Record<string, unknown> {
   const copy = redactDeep(args) as Record<string, unknown>;
+  if (typeof copy['url'] === 'string') copy['url'] = redactUrl(copy['url']);
 
   switch (tool) {
     case 'type': {

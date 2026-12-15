@@ -20,10 +20,12 @@ import {
   BatchInputSchema,
   checkEvalJsSafety,
   isUrlBlocked,
+  JournalTargetSchema,
   TabPilotErrorCode,
   TOOL_INPUT_SCHEMAS,
   wrapUntrustedContent,
   type BatchableToolName,
+  type JournalMeta,
   type ToolCallMessage,
   type ToolName,
   type ToolResultMessage,
@@ -60,12 +62,16 @@ export const DEFAULT_NAVIGATION_TIMEOUT_MS = 20_000;
 export const FILE_CHOOSER_TIMEOUT_MS = 1_500;
 const NETWORK_IDLE_QUIET_MS = 500;
 const WAIT_POLL_MS = 200;
+/** How long a flow step waits for its target while the previous step's page loads. */
+const FLOW_TARGET_WAIT_MS = 5_000;
 
 const KEY_MODIFIERS = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
 
 export interface ToolOutcome {
   result: unknown;
   untrusted: boolean;
+  /** For the daemon's action journal; the agent never sees it. */
+  journal?: JournalMeta;
 }
 
 export interface ToolContext {
@@ -547,6 +553,7 @@ export class ToolDispatcher {
         result: outcome.result,
         _meta: {
           untrusted: outcome.untrusted,
+          ...(outcome.journal === undefined ? {} : { journal: outcome.journal }),
           durationMs: Math.max(0, this.#now() - startedAt),
         },
       };
@@ -661,10 +668,12 @@ export class ToolDispatcher {
       case 'form_input': {
         const tabId = await this.#openTab(args, context);
         await this.#gateOrigin(context, tabId, 'form_input');
+        const journal = await this.#describe(tabId, asString(args['ref']));
         const response = await this.#content(tabId, 'form_input', args);
         return {
           result: { set: true, ...(response['redacted'] === true ? { redacted: true } : {}) },
           untrusted: false,
+          journal,
         };
       }
 
@@ -1090,6 +1099,8 @@ export class ToolDispatcher {
 
     const button = (asString(args['button']) ?? 'left') as 'left' | 'right' | 'middle';
     const clickCount = asNumber(args['clickCount']) ?? 1;
+    // Before the click: it may navigate away.
+    const journal = await this.#describe(tabId, asString(args['ref']));
     if (flowGuard !== undefined) await this.#assertTabOrigin(tabId, flowGuard.expectedOrigin);
     await this.#mouse(tabId, 'mouseMoved', target);
     await this.#mouse(tabId, 'mousePressed', target, { button, clickCount });
@@ -1101,7 +1112,7 @@ export class ToolDispatcher {
       y: target.y,
       name: target.accessibleName,
     });
-    return { result: { clicked: true }, untrusted: false };
+    return { result: { clicked: true }, untrusted: false, journal };
   }
 
   async #targetFrom(
@@ -1117,6 +1128,24 @@ export class ToolDispatcher {
       throw invalidArgs('a ref or both x and y are required');
     }
     return { x, y, width: 0, height: 0, isHighRisk: false };
+  }
+
+  /** Best effort: a missing description must never stop the action. */
+  async #describe(tabId: number, ref: string | undefined): Promise<JournalMeta> {
+    const meta: JournalMeta = {};
+    try {
+      const url = (await this.#tab(tabId)).url;
+      if (url !== undefined) meta.url = url;
+      if (ref !== undefined) {
+        const parsed = JournalTargetSchema.safeParse(
+          await this.#content(tabId, 'describe_target', { ref }),
+        );
+        if (parsed.success) meta.target = parsed.data;
+      }
+    } catch {
+      // Journal only.
+    }
+    return meta;
   }
 
   async #resolveRef(tabId: number, ref: string): Promise<ResolvedTarget> {
@@ -1188,6 +1217,7 @@ export class ToolDispatcher {
 
     const ref = asString(args['ref']);
     const text = String(args['text'] ?? '');
+    const journal = await this.#describe(tabId, ref);
     const prepared = await this.#content(tabId, 'prepare_type', ref === undefined ? {} : { ref });
     const marker = asString(prepared['marker']);
 
@@ -1251,7 +1281,7 @@ export class ToolDispatcher {
           ? 'The field does not contain the typed text. Focus the composer and retry.'
           : 'No editable element is focused, so the typed text could not be verified.';
       }
-      return { result, untrusted: false };
+      return { result, untrusted: false, journal };
     } finally {
       if (marker !== undefined) {
         try {
@@ -2015,7 +2045,7 @@ export class ToolDispatcher {
       action === 'click' ? 'click' : 'form_input',
       canonicalOrigin,
     );
-    const exact = await this.#content(tabId, 'find_exact', { role, name });
+    const exact = await this.#findFlowTarget(tabId, canonicalOrigin, role, name);
     if (exact['count'] !== 1 || !Array.isArray(exact['matches'])) {
       const count = typeof exact['count'] === 'number' ? exact['count'] : 0;
       throw invalidArgs(`flow target must match exactly once; found ${count}`);
@@ -2037,6 +2067,43 @@ export class ToolDispatcher {
       await this.#content(tabId, 'form_input', { ref, value: args['text'] });
     }
     return { result: { performed: true, action }, untrusted: false };
+  }
+
+  /**
+   * The step before may have opened a new page, so a missing target is looked up
+   * again for a short time. Nothing has been clicked or typed yet, so this
+   * cannot repeat an action. Two or more matches stop at once.
+   */
+  async #findFlowTarget(
+    tabId: number,
+    origin: string,
+    role: string,
+    name: string,
+  ): Promise<Record<string, unknown>> {
+    const deadline = this.#now() + FLOW_TARGET_WAIT_MS;
+    for (;;) {
+      let found: Record<string, unknown> | undefined;
+      let failure: unknown;
+      try {
+        found = await this.#content(tabId, 'find_exact', { role, name });
+      } catch (cause) {
+        failure = cause; // The content script is away while a page loads.
+      }
+      if (found !== undefined && found['count'] !== 0) return found;
+      if (this.#now() >= deadline) {
+        if (found !== undefined) return found;
+        throw failure;
+      }
+      await this.#sleep(WAIT_POLL_MS);
+      if (this.#killSwitch) {
+        throw new ToolError(
+          TabPilotErrorCode.KILL_SWITCH_ACTIVE,
+          'kill switch is on — resume from the side panel',
+          NEXT_STEPS.resume,
+        );
+      }
+      await this.#assertTabOrigin(tabId, origin);
+    }
   }
 
   async #dialog(args: Record<string, unknown>, context: ToolContext): Promise<ToolOutcome> {
@@ -2117,6 +2184,8 @@ export class ToolDispatcher {
     const parsed = BatchInputSchema.parse(args);
     const stopOnError = parsed.stopOnError !== false;
     const results: unknown[] = [];
+    const journalSteps: NonNullable<JournalMeta['steps']> = [];
+    const journal: JournalMeta = { steps: journalSteps };
 
     for (let index = 0; index < parsed.steps.length; index += 1) {
       const step = parsed.steps[index];
@@ -2132,15 +2201,22 @@ export class ToolDispatcher {
           context,
         );
         results.push(outcome.result);
+        const { url, target } = outcome.journal ?? {};
+        journalSteps.push({
+          ok: true,
+          ...(url === undefined ? {} : { url }),
+          ...(target === undefined ? {} : { target }),
+        });
       } catch (cause) {
         results.push(toErrorPayload(cause));
+        journalSteps.push({ ok: false });
         if (stopOnError) {
-          return { result: { results, stoppedAt: index }, untrusted: false };
+          return { result: { results, stoppedAt: index }, untrusted: false, journal };
         }
       }
     }
 
-    return { result: { results }, untrusted: false };
+    return { result: { results }, untrusted: false, journal };
   }
 
   // -- result helpers -------------------------------------------------------

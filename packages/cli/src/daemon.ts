@@ -31,16 +31,19 @@ import {
   TabPilotErrorCode,
   TOOL_INPUT_SCHEMAS,
   TOOL_NAMES,
+  JournalMetaSchema,
+  type JournalMeta,
   versionMismatchHint,
 } from '@tabpilot/protocol';
 
 import { AuditLogger, type AuditStatus } from './audit.js';
+import { Journal } from './journal.js';
 import {
   daemonSocketError,
   isDaemonSocketPermissionErrno,
   probeDaemonSocket,
 } from './client.js';
-import { getAuditDir, getPayloadsDir, getPidPath, getSocketPath, ensurePrivateDir } from './paths.js';
+import { getAuditDir, getPayloadsDir, getPidPath, getRunsDir, getSocketPath, ensurePrivateDir } from './paths.js';
 import { PayloadStore } from './payload-store.js';
 import {
   type ConnectedBrowser,
@@ -61,6 +64,8 @@ export interface DaemonOptions {
   pidPath?: string;
   /** Defaults to `<home>/audit`. */
   auditDir?: string;
+  /** Action journals. Defaults to `runs` next to the audit directory. */
+  runsDir?: string;
   /** Defaults to `<home>/payloads`. */
   payloadsDir?: string;
   /** Results over this size are replaced by a handle. Default 32 KiB. */
@@ -115,6 +120,7 @@ interface CallRecord {
   peer: Peer;
   startedAt: number;
   settled: boolean;
+  journal?: JournalMeta;
 }
 
 interface ToolResultPayload {
@@ -201,6 +207,7 @@ export class TabPilotDaemon {
   readonly socketPath: string;
   readonly pidPath: string;
   readonly audit: AuditLogger;
+  private readonly journal: Journal;
   readonly payloadStore: PayloadStore;
   readonly sessions: SessionManager;
 
@@ -240,6 +247,14 @@ export class TabPilotDaemon {
       dir: options.auditDir ?? getAuditDir(),
       ringSize: options.auditRingSize,
     });
+    this.journal = new Journal({
+      dir:
+        options.runsDir ??
+        (options.auditDir === undefined
+          ? getRunsDir()
+          : path.join(path.dirname(options.auditDir), 'runs')),
+    });
+    this.journal.prune();
     this.payloadStore = new PayloadStore({
       dir: options.payloadsDir ?? getPayloadsDir(),
       maxInlineBytes: this.maxInlineBytes,
@@ -1264,7 +1279,11 @@ export class TabPilotDaemon {
     }
 
     const result = raw['result'];
-    const meta = isRecord(raw['_meta']) ? raw['_meta'] : {};
+    const { journal, ...meta } = isRecord(raw['_meta']) ? raw['_meta'] : {};
+    const parsedJournal = JournalMetaSchema.safeParse(journal);
+    if (parsedJournal.success) {
+      pending.record.journal = parsedJournal.data;
+    }
     const bytes = this.payloadStore.bytesOf(result);
 
     if (bytes > this.maxInlineBytes) {
@@ -1347,7 +1366,47 @@ export class TabPilotDaemon {
         : `${payload.error?.code ?? 'ERROR'}: ${payload.error?.message ?? 'unknown error'}`,
     });
 
+    this.writeJournal(record, payload);
+
     this.sendResult(record.peer, record.id, record.sessionId, payload);
+  }
+
+  private writeJournal(record: CallRecord, payload: ToolResultPayload): void {
+    const sessionName = this.sessions.getSession(record.sessionId)?.sessionName;
+    const base = {
+      sessionId: record.sessionId,
+      ...(sessionName === undefined ? {} : { sessionName }),
+      agent: record.agent,
+      durationMs: Date.now() - record.startedAt,
+      resultBytes: Buffer.byteLength(JSON.stringify(payload.result ?? payload.error ?? null)),
+    };
+    const steps = record.journal?.steps;
+    const calls = record.args['steps'];
+    if (record.tool === 'batch' && steps !== undefined && Array.isArray(calls)) {
+      // One line per step, so a batch reads like the same calls made singly.
+      for (const [index, step] of steps.entries()) {
+        const call: unknown = calls[index];
+        if (!isRecord(call) || typeof call['tool'] !== 'string') continue;
+        this.journal.log({
+          ...base,
+          ...step,
+          tool: call['tool'],
+          args: isRecord(call['args']) ? call['args'] : {},
+          durationMs: index === 0 ? base.durationMs : 0,
+          resultBytes: index === 0 ? base.resultBytes : 0,
+        });
+      }
+      return;
+    }
+    this.journal.log({
+      ...base,
+      tool: record.tool,
+      args: record.args,
+      ok: payload.ok,
+      ...(record.journal?.url === undefined ? {} : { url: record.journal.url }),
+      ...(record.journal?.target === undefined ? {} : { target: record.journal.target }),
+      ...(payload.ok ? {} : { error: payload.error?.code ?? 'ERROR' }),
+    });
   }
 
   /** Keep `tabs_create` tab ids on the session so a later `--session` reattach still owns them. */

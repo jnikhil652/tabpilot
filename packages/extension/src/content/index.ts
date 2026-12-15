@@ -8,7 +8,7 @@
  * page) is safe because the registration is guarded on `chrome.runtime`.
  */
 
-import { buildA11yTree } from './a11y-tree';
+import { buildA11yTree, getAccessibleName, getRole } from './a11y-tree';
 import { getRefTarget, setFormInput, type FormInputValue } from './dom-actions';
 import {
   clearFileInputMarker,
@@ -141,6 +141,21 @@ export function handleContentMessage(
           cursor: asNumber(args['cursor']),
         });
         return { ok: true, ...result };
+      }
+
+      case 'describe_target': {
+        const el = registry.resolve(requireRef(args));
+        if (el === null) return { ok: false, error: 'ref not found' };
+        const role = getRole(el) ?? '';
+        const name = getAccessibleName(el);
+        const href = el.tagName === 'A' ? (el as HTMLAnchorElement).href : '';
+        return {
+          ok: true,
+          role,
+          name,
+          unique: name !== '' && findExactElements(doc, role, name, registry).length === 1,
+          ...(/^https?:/.test(href) ? { href } : {}),
+        };
       }
 
       case 'resolve_ref': {

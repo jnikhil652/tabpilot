@@ -50,6 +50,7 @@ import {
   isUrlBlocked,
   matchUrlPattern,
   redactSensitiveArgs,
+  redactUrl,
   wrapUntrustedContent,
 } from '../src/index.js';
 
@@ -865,6 +866,26 @@ describe('safety', () => {
 
     expect(redactSensitiveArgs('navigate', { url: 'https://example.com' })).toEqual({
       url: 'https://example.com',
+    });
+  });
+});
+
+describe('redactUrl', () => {
+  it('hides secrets and leaves ordinary addresses alone', () => {
+    const plain = 'https://a.example/orders?page=2&sort=date#top';
+    expect(redactUrl(plain)).toBe(plain);
+    expect(redactUrl('/dashboard')).toBe('/dashboard');
+    for (const url of [
+      'https://a.example/cb?code=s3cret&page=2',
+      'https://a.example/cb?access_token=s3cret',
+      'https://a.example/cb#id_token=s3cret&x=1',
+      'https://a.example/cb#/route?token=s3cret',
+      'https://user:s3cret@a.example/',
+    ]) {
+      expect(redactUrl(url)).not.toContain('s3cret');
+    }
+    expect(redactSensitiveArgs('navigate', { url: 'https://a.example/?token=s3cret' })).toEqual({
+      url: 'https://a.example/?token=redacted',
     });
   });
 });

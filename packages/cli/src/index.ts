@@ -28,6 +28,8 @@ import {
   runInstall,
   runUninstall,
 } from './installer.js';
+import { buildDraft, finishDraft, isDraft } from './flow-draft.js';
+import { readSessionRun } from './journal.js';
 import { runMcpServer } from './mcp.js';
 import { bindFlow, flowListOutput, getFlowsDir, removeFlow, runFlow, saveFlow } from './flows.js';
 import { CLI_VERSION } from './version.js';
@@ -57,7 +59,8 @@ Usage:
   tabpilot uninstall [options]  remove the integration (keeps the binary)
   tabpilot fetch <handle>       fetch a large result stored by the daemon
   tabpilot flow list            list installed saved flows
-  tabpilot flow save <file>     validate and install one flow JSON file
+  tabpilot flow draft <name> --session <name>   draft a flow from what a session did
+  tabpilot flow save <file>     validate and install one flow or finished draft
   tabpilot flow run <name> --input <json> [--tab-id <id>]
   tabpilot flow bind <name> --browser <alias|id> | --clear
   tabpilot flow remove <name>   remove a flow and refresh the index
@@ -265,7 +268,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const args = rest.slice(1);
       if (subcommand === 'help' || subcommand === undefined || wantsHelp(args)) {
         process.stdout.write(
-          'Usage: tabpilot flow list | save <file> | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
+          'Usage: tabpilot flow list | draft <name> --session <name> [--description <text>] [--last <n>] [--out <file>] | save <file> [--check-text <text> | --check-url <pattern> | --accept-check] | run <name> --input <json> [--tab-id <id>] [--session <name>] [--agent <name>] [--browser <alias|browserId>] | bind <name> --browser <alias|browserId> | bind <name> --clear | remove <name>\n',
         );
         return 0;
       }
@@ -276,8 +279,18 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           return 0;
         }
         if (subcommand === 'save') {
-          if (args.length !== 1) throw new Error('usage: tabpilot flow save <file>');
-          const flow = saveFlow(args[0]!);
+          const [file, flag, value] = args;
+          if (file === undefined || args.length > 3) throw new Error('usage: tabpilot flow save <file>');
+          const check =
+            flag === '--accept-check' && value === undefined
+              ? ('suggested' as const)
+              : (flag === '--check-text' || flag === '--check-url') && value !== undefined
+                ? { kind: flag === '--check-text' ? ('text' as const) : ('url' as const), value }
+                : undefined;
+          if (flag !== undefined && check === undefined) throw new Error(`invalid flow save option ${flag}`);
+          const draft = isDraft(JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')));
+          if (!draft && check !== undefined) throw new Error(`${flag} only applies to a draft`);
+          const flow = saveFlow(file, draft ? (value_) => finishDraft(value_, check) : undefined);
           process.stdout.write(
             `${JSON.stringify({ ok: true, saved: flow.name, index: path.join(getFlowsDir(), 'INDEX.md') })}\n`,
           );
@@ -287,6 +300,36 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           if (args.length !== 1) throw new Error('usage: tabpilot flow remove <name>');
           removeFlow(args[0]!);
           process.stdout.write(`${JSON.stringify({ ok: true, removed: args[0] })}\n`);
+          return 0;
+        }
+        if (subcommand === 'draft') {
+          const [name, ...flags] = args;
+          const options = new Map<string, string>();
+          for (let i = 0; i < flags.length; i += 2) {
+            const value = flags[i + 1];
+            if (!['--session', '--description', '--last', '--out'].includes(flags[i]!) || value === undefined)
+              throw new Error(`invalid flow draft option ${flags[i]}`);
+            options.set(flags[i]!, value);
+          }
+          const session = options.get('--session');
+          if (name === undefined || session === undefined)
+            throw new Error('usage: tabpilot flow draft <name> --session <name>');
+          if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name))
+            throw new Error('flow name must be lowercase letters, digits, and hyphens');
+          const last = options.has('--last') ? Number(options.get('--last')) : undefined;
+          if (last !== undefined && (!Number.isSafeInteger(last) || last < 1))
+            throw new Error('--last must be a positive whole number');
+          const run = readSessionRun(session);
+          if (run.length === 0) throw new Error(`no recorded actions for session "${session}"`);
+          const draft = buildDraft(last === undefined ? run : run.slice(-last), {
+            name,
+            description: options.get('--description') ?? `Draft from session ${session}`,
+          });
+          const file = path.resolve(options.get('--out') ?? `${name}.draft.json`);
+          fs.writeFileSync(file, `${JSON.stringify(draft, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+          process.stdout.write(
+            `${JSON.stringify({ ok: true, file, problems: draft.problems, suggestedCheck: draft.suggestedCheck, steps: (draft.flow['steps'] as unknown[]).length, inputs: Object.keys(draft.flow['inputs'] as object) }, null, 2)}\n`,
+          );
           return 0;
         }
         if (subcommand === 'bind') {
