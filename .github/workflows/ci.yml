@@ -41,14 +41,15 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      # First: packages type-check against the built protocol package.
+      - name: Build
+        run: pnpm build
+
       - name: Typecheck
         run: pnpm typecheck
 
       - name: Test
         run: pnpm test
-
-      - name: Build
-        run: pnpm build
 
       - name: Zip extension
         working-directory: packages/extension
