@@ -596,6 +596,12 @@ export class CdpManager {
       ),
     );
 
+    // Chrome holds back mouse input in a tab it is not drawing: clicks took
+    // seconds and scrolling never finished. This keeps background tabs usable.
+    await this.#rawSend(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(
+      (cause: unknown) => this.#logger(`focus emulation failed on tab ${tabId}: ${messageOf(cause)}`),
+    );
+
     // Cross-origin iframes: auto-attach child targets as flat sessions so
     // their console/network events arrive on the parent target id.
     try {

@@ -50,8 +50,16 @@ async function setup(idleTimeoutMs = 0) {
   const dispatcher = new ToolDispatcher({ cdp, tabGroups, approvals, chromeApi, now: () => 100 });
   await approvals.setYoloMode(true);
   await tabGroups.tabsCreate('s', tab.url, true, { agentName: 'codex' });
-  const call = (tool: ToolName, args: Record<string, unknown>) =>
-    dispatcher.dispatch({ type: 'tool_call', id: 'c', sessionId: 's', agentName: 'codex', tool, args });
+  const call = (tool: ToolName, args: Record<string, unknown>, replay = false) =>
+    dispatcher.dispatch({
+      type: 'tool_call',
+      id: 'c',
+      sessionId: 's',
+      agentName: 'codex',
+      tool,
+      args,
+      ...(replay ? { replay } : {}),
+    });
   return { call, cdp, tabGroups, approvals, detach };
 }
 
@@ -115,4 +123,15 @@ it('asks again when Chrome drops a screenshot during a page change', async () =>
   expect(asked).toBe(2);
   vi.useRealTimers();
   cdp.dispose();
+});
+
+it('takes replay screenshots when the call leaves out the tab id', async () => {
+  const page = await setup();
+  const shot = vi.spyOn(page.cdp, 'captureScreenshot').mockResolvedValue({ data: 'AAAA' });
+  const result = await page.call('eval_js', { expression: '1' }, true);
+  expect(shot).toHaveBeenCalledWith(1, expect.anything());
+  expect(JSON.stringify(result._meta)).toContain('AAAA');
+  page.cdp.dispose();
+  page.tabGroups.dispose();
+  page.approvals.dispose();
 });

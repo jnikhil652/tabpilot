@@ -59,3 +59,12 @@ The check now ignores whitespace, and TabPilot types again only into a field tha
 
 Large results in `~/.tabpilot/payloads` were meant to expire after 30 minutes, but their files were
 never deleted. The daemon now removes expired ones every five minutes, older leftovers included.
+
+## 0.8.3 fixes
+
+Found by running five agents in one Chrome window:
+
+- In a background tab, `scroll` hung for 30 seconds and failed, and clicks took about 6 seconds.
+  Chrome holds back mouse input in tabs it is not drawing. TabPilot now turns on focus emulation
+  while it is attached, so the page also believes it is visible.
+- `--replay` took no screenshots when a call left out the tab id, which is how agents usually call.

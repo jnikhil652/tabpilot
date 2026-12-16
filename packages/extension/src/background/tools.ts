@@ -635,11 +635,11 @@ export class ToolDispatcher {
       );
     }
 
-    if (DIALOG_SAFE.has(tool)) return this.#perform(tool, args, context);
+    if (DIALOG_SAFE.has(tool)) return this.#perform(tool, args, context, undefined);
     const tabId =
       asNumber(args['tabId']) ??
       (await this.#tabGroups.tabsContext(context.sessionId)).tabs.find((tab) => tab.active)?.tabId;
-    if (tabId === undefined) return this.#perform(tool, args, context);
+    if (tabId === undefined) return this.#perform(tool, args, context, undefined);
 
     // A dialog freezes the page, so anything sent to it would hang.
     const open = this.#cdp.getDialog(tabId);
@@ -650,7 +650,7 @@ export class ToolDispatcher {
         if (id === tabId) resolve(dialog);
       });
     });
-    const work = this.#perform(tool, args, context);
+    const work = this.#perform(tool, args, context, tabId);
     try {
       const first = await Promise.race([
         work.then((outcome) => ({ outcome })),
@@ -683,10 +683,10 @@ export class ToolDispatcher {
     tool: ToolName,
     args: Record<string, unknown>,
     context: ToolContext,
+    tabId: number | undefined,
   ): Promise<ToolOutcome> {
     await this.#enforcePolicy(tool, args, context);
 
-    const tabId = asNumber(args['tabId']);
     const replay =
       tabId !== undefined && (context.replay === true || this.#approvals.replayShots);
     if (!replay) return this.#run(tool, args, context);

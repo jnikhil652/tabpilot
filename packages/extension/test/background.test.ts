@@ -394,6 +394,7 @@ describe('CdpManager', () => {
       'Runtime.enable',
       'Network.enable',
       'DOM.enable',
+      'Emulation.setFocusEmulationEnabled',
       'Target.setAutoAttach',
     ]);
     expect(debug.commands.at(-1)?.params).toEqual({
