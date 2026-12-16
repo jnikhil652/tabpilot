@@ -186,10 +186,13 @@ export class PayloadStore {
 
       let expired = false;
       try {
-        const record = JSON.parse(
-          fs.readFileSync(path.join(this.dir, file), 'utf8'),
-        ) as StoredPayload;
-        expired = typeof record.expiresAt !== 'number' || record.expiresAt <= now;
+        const full = path.join(this.dir, file);
+        // Old files can add up to gigabytes, so do not read them.
+        expired = fs.statSync(full).mtimeMs + this.ttlMs <= now;
+        if (!expired) {
+          const record = JSON.parse(fs.readFileSync(full, 'utf8')) as StoredPayload;
+          expired = typeof record.expiresAt !== 'number' || record.expiresAt <= now;
+        }
       } catch {
         expired = true;
       }

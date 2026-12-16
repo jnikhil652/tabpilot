@@ -82,6 +82,8 @@ export interface DaemonOptions {
   maxInlineBytes?: number;
   /** Payload TTL. Default 30 minutes. */
   payloadTtlMs?: number;
+  /** How often expired payloads are deleted. Default 5 minutes. */
+  payloadSweepMs?: number;
   /** Collapsed-session cleanup delay. Default 10 minutes. */
   sessionCleanupMs?: number;
   /** Ring-buffer size for the in-memory audit feed. Default 200. */
@@ -250,6 +252,8 @@ export class TabPilotDaemon {
   private readonly omitDaemonVersion: boolean;
   private readonly startedAt: number;
   private server?: net.Server;
+  private readonly payloadSweepMs: number;
+  private payloadSweep?: ReturnType<typeof setInterval>;
   /** True only after this process successfully bound `socketPath`. */
   private socketBound = false;
   private killSwitch = false;
@@ -259,6 +263,7 @@ export class TabPilotDaemon {
     this.socketPath = options.socketPath ?? getSocketPath();
     this.pidPath = options.pidPath ?? getPidPath();
     this.maxInlineBytes = options.maxInlineBytes ?? 32_768;
+    this.payloadSweepMs = options.payloadSweepMs ?? 5 * 60_000;
     this.toolTimeoutMs = options.toolTimeoutMs ?? 120_000;
     this.blockedUrlPatterns = options.blockedUrlPatterns ?? [];
     this.version = options.version ?? CLI_VERSION;
@@ -337,6 +342,8 @@ export class TabPilotDaemon {
     fs.chmodSync(this.socketPath, 0o600);
     fs.writeFileSync(this.pidPath, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600 });
     fs.chmodSync(this.pidPath, 0o600);
+    this.payloadSweep = setInterval(() => void this.payloadStore.cleanup(), this.payloadSweepMs);
+    this.payloadSweep.unref();
   }
 
   /** Close sockets, settle pending calls, clear timers, unlink socket and pid file. */
@@ -345,6 +352,7 @@ export class TabPilotDaemon {
       return;
     }
     this.stopped = true;
+    clearInterval(this.payloadSweep);
     this.cancelBrowserWaiters({
       ok: false,
       error: createToolError(

@@ -492,3 +492,21 @@ describe('doctor daemon version', () => {
     expect(text).toContain('--restart');
   });
 });
+
+describe('stored payloads', () => {
+  it('are deleted once expired, including those of an earlier daemon', async () => {
+    const dir = path.join(home, 'payloads');
+    fs.mkdirSync(dir, { recursive: true });
+    const write = (name: string, expiresAt: number): string => {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, JSON.stringify({ expiresAt, data: 'x', meta: {} }));
+      return file;
+    };
+    const old = write('tp_00000001.json', Date.now() - 1000);
+    const fresh = write('tp_00000002.json', Date.now() + 60_000);
+    await startOwned({ payloadSweepMs: 20 });
+    await delay(200);
+    expect(fs.existsSync(old)).toBe(false);
+    expect(fs.existsSync(fresh)).toBe(true);
+  });
+});
