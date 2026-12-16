@@ -50,3 +50,9 @@ The benchmark in `bench/browser-tools/` found these:
   arguments. The CLI was not affected.
 - A screenshot taken while Chrome swapped pages hung for 30 seconds and failed. It is now asked
   for again after one second.
+
+## 0.8.2 fix
+
+`type` wrote a multi-paragraph LinkedIn post three times, once with every letter doubled. Rich
+editors read line breaks back differently, so the check failed and the text was typed again.
+The check now ignores whitespace, and TabPilot types again only into a field that did not change.

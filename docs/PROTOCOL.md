@@ -282,7 +282,7 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `click` | `{ ref? , x? , y? , button?: "left"\|"right"\|"middle", clickCount? }` | `{ clicked: true }` — `ref` or `x`+`y` required. Scrolls the ref into view and uses its centre. CDP `Input.dispatchMouseEvent` |
 | `hover` | `{ ref? , x? , y? }` | `{ hovered: true }` |
 | `drag` | `{ fromRef? , toRef? , from?: { x, y }, to?: { x, y } }` | `{ dragged: true }` |
-| `type` | `{ text, ref? , submit? }` | `{ typed: true, verified, method: "insertText"\|"keyEvents"\|"execCommand", warning? }` — focuses a ref's editable target (the node itself, or the deepest contenteditable, text box, textarea, or input inside it, including an open shadow root), then `Input.insertText`, per-key events, then `execCommand('insertText')`. `warning` is set when `verified` is false. |
+| `type` | `{ text, ref? , submit? }` | `{ typed: true, verified, method: "insertText"\|"keyEvents"\|"execCommand", warning? }` — focuses a ref's editable target (the node itself, or the deepest contenteditable, text box, textarea, or input inside it, including an open shadow root), then `Input.insertText`. Only if the field did not change at all does it try per-key events, then `execCommand('insertText')`. Whitespace is ignored when checking. `warning` is set when `verified` is false. |
 | `key` | `{ key }` | `{ pressed: true }` — chord string such as `cmd+a`, CDP `Input.dispatchKeyEvent` |
 | `scroll` | `{ direction: "up"\|"down"\|"left"\|"right", amount? , ref? , x? , y? }` | `{ scrolled: true }` |
 | `read_page` | `{ ref? , interactiveOnly? , depth? , maxChars? }` | `{ tree, truncated, handle? }` — compact a11y tree, `ref_N` ids |

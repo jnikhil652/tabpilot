@@ -292,6 +292,15 @@ describe('type', () => {
     ]);
     const insert = harness.commands.find((command) => command.method === 'Input.insertText');
     expect(insert?.params).toMatchObject({ text: 'Hi' });
+    // Only `char` may carry text, or each character is typed twice.
+    expect(
+      harness.commands.filter(
+        (command) =>
+          command.method === 'Input.dispatchKeyEvent' &&
+          command.params?.['type'] !== 'char' &&
+          command.params?.['text'] !== undefined,
+      ),
+    ).toEqual([]);
   });
 
   it('falls back to execCommand when insertText and key events do not land', async () => {
@@ -328,6 +337,28 @@ describe('type', () => {
         Object.defineProperty(document, 'execCommand', previous);
       }
     }
+  });
+
+  it.each([
+    ['accepts paragraphs that read back with extra line breaks', 'One\n\n\n\n\nTwo', true],
+    ['does not type again when the field changed in another way', 'ONE TWO', false],
+  ])('%s', async (_name, shown, verified) => {
+    document.body.innerHTML = '<div id="editor" contenteditable="true" tabindex="0"></div>';
+    const editor = document.querySelector('#editor')!;
+    const harness = createHarness();
+    harnesses.push(harness);
+    // jsdom has no innerText; the getter stands in for what the editor renders.
+    Object.defineProperty(editor, 'innerText', {
+      get: () => (editor.textContent === '' ? '' : shown),
+    });
+    const result = await callType(harness, {
+      ref: harness.registry.assign(editor),
+      text: 'One\n\nTwo',
+    });
+    expect(result.result).toMatchObject({ verified, method: 'insertText' });
+    expect(editor.textContent).toBe('One\n\nTwo');
+    expect(charEvents(harness.commands)).toHaveLength(0);
+    if (!verified) expect(JSON.stringify(result.result)).toContain('may appear twice');
   });
 
   it('returns an error when the field never takes focus', async () => {

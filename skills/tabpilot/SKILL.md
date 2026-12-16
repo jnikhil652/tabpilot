@@ -80,7 +80,7 @@ tabpilot select_browser --json '{"browserAlias":"jnikhil652"}'
 tabpilot switch_browser --json '{"browserAlias":"jnikhil652"}'
 ```
 
-`type` returns `verified` (true when the text landed) and `method` (`insertText`, `keyEvents`, or `execCommand`). A contenteditable counts. `switch_browser` pins a connected profile immediately, or waits for it to connect.
+`type` returns `verified` (true when the text landed) and `method` (`insertText`, `keyEvents`, or `execCommand`). Line breaks and spacing may read back differently and still count. When `verified` is false, read the field before typing again: the text may already be there. A contenteditable counts. `switch_browser` pins a connected profile immediately, or waits for it to connect.
 
 `batch` stops at the first error. One call for a short form is better than one turn per field:
 

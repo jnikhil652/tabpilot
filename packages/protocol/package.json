@@ -1,6 +1,6 @@
 {
   "name": "@tabpilot/protocol",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "private": true,
   "type": "module",
   "description": "Versioned wire protocol (zod schemas) shared by the TabPilot extension, host, daemon, MCP server and CLI.",

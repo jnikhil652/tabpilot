@@ -302,7 +302,9 @@ function textLanded(before: string, after: string, text: string): boolean {
   if (text === '') {
     return true;
   }
-  return after !== before && after.includes(text);
+  // Editors show one line break as several, or as non-breaking spaces.
+  const plain = (value: string): string => value.replace(/[\s\u200b\ufeff]+/g, '');
+  return after !== before && plain(after).includes(plain(text));
 }
 
 function typePoint(response: Record<string, unknown>): Point {
@@ -1472,19 +1474,26 @@ export class ToolDispatcher {
       await this.#cdp.sendCommand(tabId, 'Input.insertText', { text });
 
       let verified = false;
+      let changed = false;
       if (canVerify) {
-        verified = textLanded(before, await this.#readTypeText(tabId, marker), text);
-        if (!verified && text !== '') {
+        // Type again only into an untouched field, or the text would appear twice.
+        let after = await this.#typedText(tabId, marker, before, text);
+        verified = textLanded(before, after, text);
+        if (!verified && after === before) {
           method = 'keyEvents';
           await this.#content(tabId, 'focus_type_target', { marker });
           await this.#typeCharacters(tabId, text);
-          verified = textLanded(before, await this.#readTypeText(tabId, marker), text);
+          after = await this.#typedText(tabId, marker, before, text);
+          verified = textLanded(before, after, text);
         }
-        if (!verified && text !== '') {
+        changed = after !== before;
+        if (!verified && !changed) {
           method = 'execCommand';
           await this.#content(tabId, 'focus_type_target', { marker });
           const execed = await this.#content(tabId, 'exec_type', { marker, text });
-          verified = textLanded(before, asString(execed['text']) ?? '', text);
+          after = asString(execed['text']) ?? '';
+          changed = after !== before;
+          verified = textLanded(before, after, text);
         }
       }
 
@@ -1507,7 +1516,9 @@ export class ToolDispatcher {
         method,
       };
       if (result['verified'] !== true) {
-        result['warning'] = canVerify
+        result['warning'] = changed
+          ? 'The field changed but does not match the typed text. Read it before typing again, or the text may appear twice.'
+          : canVerify
           ? 'The field does not contain the typed text. Focus the composer and retry.'
           : 'No editable element is focused, so the typed text could not be verified.';
       }
@@ -1570,6 +1581,18 @@ export class ToolDispatcher {
     return afterClick['focused'] === true;
   }
 
+  /** The field's text once `text` shows up, or after a short wait. */
+  async #typedText(tabId: number, marker: string, before: string, text: string): Promise<string> {
+    let after = await this.#readTypeText(tabId, marker);
+    for (let i = 0; i < 6 && !textLanded(before, after, text); i += 1) {
+      // oxlint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      // oxlint-disable-next-line no-await-in-loop
+      after = await this.#readTypeText(tabId, marker);
+    }
+    return after;
+  }
+
   async #readTypeText(tabId: number, marker: string): Promise<string> {
     const response = await this.#content(tabId, 'read_type_target', { marker });
     return asString(response['text']) ?? '';
@@ -1586,10 +1609,9 @@ export class ToolDispatcher {
         modifiers: 0,
       };
       await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', {
-        type: 'keyDown',
+        // A keyDown with text types the character by itself, and `char` would type it again.
+        type: 'rawKeyDown',
         ...base,
-        text: stroke.text,
-        unmodifiedText: stroke.text,
       });
       await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', {
         type: 'char',
