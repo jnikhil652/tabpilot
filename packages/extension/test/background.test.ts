@@ -995,6 +995,62 @@ describe('ToolDispatcher', () => {
     approvalManager.dispose();
   });
 
+  it('checks site rules on the current tab when the call leaves out the tab id', async () => {
+    const debug = createDebugger();
+    const tabs = createTabChrome();
+    const approvals = createApprovalChrome();
+    const cdp = new CdpManager({ chromeApi: { debugger: debug }, idleTimeoutMs: 0 });
+    const tabGroups = new TabGroupManager({ chromeApi: tabs.chromeApi });
+    const approvalManager = new ApprovalManager({ chromeApi: approvals.chromeApi, timeoutMs: 30 });
+    const dispatcher = new ToolDispatcher({
+      chromeApi: tabs.chromeApi,
+      cdp,
+      tabGroups,
+      approvals: approvalManager,
+      now: () => 100,
+    });
+    const { tabId } = await tabGroups.tabsCreate('sess_a3f', 'https://bank.example/account', true, {
+      agentName: 'codex',
+    });
+    const policy = { rules: [{ site: 'bank.example', access: 'read-only' as const }] };
+    const call = (id: string, args: Record<string, unknown>) =>
+      dispatcher.dispatch({
+        type: 'tool_call',
+        id,
+        sessionId: 'sess_a3f',
+        agentName: 'codex',
+        tool: 'key',
+        args,
+        policy,
+      });
+
+    for (const [id, args] of [
+      ['rule-with-tab', { tabId, key: 'Enter' }],
+      ['rule-without-tab', { key: 'Enter' }],
+    ] as const) {
+      const refused = await call(id, args);
+      expect(refused.ok).toBe(false);
+      expect(refused.error).toMatchObject({ code: TabPilotErrorCode.POLICY_DENIED });
+    }
+    expect(debug.commands).toEqual([]);
+
+    // Leaving the read-only site is still allowed; only the destination is checked.
+    const leaving = await dispatcher.dispatch({
+      type: 'tool_call',
+      id: 'rule-leave',
+      sessionId: 'sess_a3f',
+      agentName: 'codex',
+      tool: 'navigate',
+      args: { url: 'https://other.example/' },
+      policy,
+    });
+    expect(leaving.error?.code).not.toBe(TabPilotErrorCode.POLICY_DENIED);
+
+    cdp.dispose();
+    tabGroups.dispose();
+    approvalManager.dispose();
+  });
+
   it('blocks every call while the kill switch is on and detaches all debuggers', async () => {
     const debug = createDebugger();
     const tabs = createTabChrome();

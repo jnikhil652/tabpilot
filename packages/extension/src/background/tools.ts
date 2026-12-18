@@ -685,7 +685,7 @@ export class ToolDispatcher {
     context: ToolContext,
     tabId: number | undefined,
   ): Promise<ToolOutcome> {
-    await this.#enforcePolicy(tool, args, context);
+    await this.#enforcePolicy(tool, args, context, tabId);
 
     const replay =
       tabId !== undefined && (context.replay === true || this.#approvals.replayShots);
@@ -1754,9 +1754,12 @@ export class ToolDispatcher {
     tool: ToolName,
     args: Record<string, unknown>,
     context: ToolContext,
+    resolvedTabId: number | undefined,
   ): Promise<void> {
     await this.#approvals.init();
-    const tabId = asNumber(args['tabId']);
+    // Agents usually leave out the tab id; the call then acts on the session's
+    // current tab, so the rules must be checked against that tab too.
+    let tabId = asNumber(args['tabId']) ?? resolvedTabId;
     if (tabId !== undefined && this.#handoffTabs.has(tabId)) {
       throw new ToolError(
         TabPilotErrorCode.HANDOFF_ACTIVE,
@@ -1770,6 +1773,10 @@ export class ToolDispatcher {
       ...(this.#approvals.readOnly ? { readOnly: true } : {}),
     };
     if (policy.readOnly !== true && (policy.rules ?? []).length === 0) return;
+    if (tabId === undefined && tool !== 'tabs_create' && tool !== 'tabs_context') {
+      const { tabs } = await this.#tabGroups.tabsContext(context.sessionId);
+      tabId = (tabs.find((tab) => tab.active) ?? tabs[0])?.tabId;
+    }
 
     const refuse = (reason: string): never => {
       throw new ToolError(
@@ -1798,7 +1805,8 @@ export class ToolDispatcher {
     });
     // Leaving or closing a blocked page is always fine.
     const leaving = tool === 'tabs_close' || goingTo !== undefined;
-    if (decision.deny !== undefined && !leaving) refuse(decision.deny);
+    if (leaving) return; // The destination was checked above.
+    if (decision.deny !== undefined) refuse(decision.deny);
     if (tabId === undefined || url === undefined) return;
     for (const account of decision.accounts) {
       // oxlint-disable-next-line no-await-in-loop

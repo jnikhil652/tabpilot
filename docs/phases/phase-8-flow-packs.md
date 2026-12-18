@@ -68,3 +68,13 @@ Found by running five agents in one Chrome window:
   Chrome holds back mouse input in tabs it is not drawing. TabPilot now turns on focus emulation
   while it is attached, so the page also believes it is visible.
 - `--replay` took no screenshots when a call left out the tab id, which is how agents usually call.
+
+## 0.8.4 fixes
+
+Found by the benchmark's security checks:
+
+- Per-site rules in `rules.json` and the account check were skipped when a call left out the tab
+  id, which is how agents usually call. The call still acted on the session's current tab, but the
+  rules were checked against no page at all. They are now checked against that tab.
+- Leaving a page (navigating away or closing the tab) no longer runs that page's account check or
+  "ask" rule. Only the destination is checked, as before.
