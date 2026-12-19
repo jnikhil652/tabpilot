@@ -107,6 +107,12 @@ const HANDOFF_POLL_MS = 1_000;
 const CLICK_SETTLE_MS = 50;
 /** Give up after about a second, for example on an element that never stops moving. */
 const CLICK_SETTLE_LOOKS = 20;
+/** Poll for the scroll position to change after a wheel, up to about 300 ms. */
+const SCROLL_POLL_MS = 50;
+const SCROLL_POLL_LOOKS = 6;
+const SCROLL_NO_MOVE_WARNING =
+  'Nothing moved: the page or element under the point is already at the end or does not scroll. ' +
+  'Pass --ref of the scrollable list or x/y over it.';
 
 const KEY_MODIFIERS = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
 
@@ -298,6 +304,52 @@ function cdpError(message: string): ToolError {
     `debugger error — ${message}`,
     NEXT_STEPS.retryCdp,
   );
+}
+
+/**
+ * Page JS that finds the element a wheel at `point` would scroll: the nearest
+ * ancestor (the element at the point itself included) that can scroll on the
+ * wheel's axis, else the document scroller. The position read and the
+ * `scrollBy` fallback share this snippet so they resolve the same target.
+ */
+function scrollTargetSnippet(point: Point, horizontal: boolean): string {
+  return `
+    const horizontal = ${JSON.stringify(horizontal)};
+    let el = document.elementFromPoint(${JSON.stringify(point.x)}, ${JSON.stringify(point.y)});
+    let target = null;
+    while (el !== null && el !== document.documentElement) {
+      const style = window.getComputedStyle(el);
+      const scrollable = horizontal
+        ? (style.overflowX === 'auto' || style.overflowX === 'scroll') && el.scrollWidth > el.clientWidth
+        : (style.overflowY === 'auto' || style.overflowY === 'scroll') && el.scrollHeight > el.clientHeight;
+      if (scrollable) { target = el; break; }
+      el = el.parentElement;
+    }
+    const scrollTarget =
+      target !== null ? target : document.scrollingElement || document.documentElement;
+  `;
+}
+
+function scrollReadExpression(point: Point, horizontal: boolean): string {
+  return `(() => {${scrollTargetSnippet(point, horizontal)}
+    return { x: scrollTarget.scrollLeft, y: scrollTarget.scrollTop };
+  })()`;
+}
+
+function scrollByExpression(
+  point: Point,
+  horizontal: boolean,
+  deltaX: number,
+  deltaY: number,
+): string {
+  return `(() => {${scrollTargetSnippet(point, horizontal)}
+    scrollTarget.scrollBy({
+      left: ${JSON.stringify(deltaX)},
+      top: ${JSON.stringify(deltaY)},
+      behavior: 'instant',
+    });
+    return true;
+  })()`;
 }
 
 function textLanded(before: string, after: string, text: string): boolean {
@@ -794,7 +846,16 @@ export class ToolDispatcher {
       case 'tabs_close': {
         const tabId = this.#requiredTabId(args);
         return {
-          result: await this.#tabGroups.tabsClose(context.sessionId, tabId),
+          result: await this.#tabGroups.tabsClose(context.sessionId, tabId, {
+            // `attach` is a no-op when already attached and enables Page.
+            ensureDebuggerAttached: async (id) => {
+              await this.#cdp.attach(id);
+            },
+            canAcceptLeavePrompt: (id) => !this.#handoffTabs.has(id) && !this.#killSwitch,
+            acceptLeavePrompt: async (id) => {
+              await this.#acceptLeave(id);
+            },
+          }),
           untrusted: false,
         };
       }
@@ -1737,17 +1798,23 @@ export class ToolDispatcher {
       const target = await this.#resolveRef(tabId, ref);
       point = { x: target.x, y: target.y };
     } else {
-      point = {
-        x: asNumber(args['x']) ?? 0,
-        y: asNumber(args['y']) ?? 0,
-      };
+      const x = asNumber(args['x']);
+      const y = asNumber(args['y']);
+      // A wheel at (0, 0) usually lands on a fixed header or sidebar that does
+      // not scroll, so default to the centre of the viewport.
+      point =
+        x === undefined && y === undefined
+          ? await this.#viewportCentre(tabId)
+          : { x: x ?? 0, y: y ?? 0 };
     }
 
     const amount = asNumber(args['amount']) ?? 500;
     const direction = asString(args['direction']) ?? 'down';
     const deltaX = direction === 'left' ? -amount : direction === 'right' ? amount : 0;
     const deltaY = direction === 'up' ? -amount : direction === 'down' ? amount : 0;
+    const horizontal = deltaX !== 0;
 
+    const before = await this.#readScrollPosition(tabId, point, horizontal);
     await this.#cdp.sendCommand(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x: point.x,
@@ -1763,7 +1830,99 @@ export class ToolDispatcher {
       x: point.x,
       y: point.y,
     });
-    return { result: { scrolled: true }, untrusted: false };
+
+    // Until the position can be read, assume the wheel landed; the checks
+    // below replace that assumption with the measured movement.
+    let moved = { x: deltaX, y: deltaY };
+    if (before !== null) {
+      let after = await this.#awaitScrollMove(tabId, point, horizontal, before);
+      if (after.x === before.x && after.y === before.y) {
+        // The wheel point missed the scroll container (or the page ate the
+        // wheel). Scroll the resolved target directly, then measure again.
+        await this.#scrollByFallback(tabId, point, horizontal, deltaX, deltaY);
+        after = await this.#awaitScrollMove(tabId, point, horizontal, before);
+      }
+      moved = { x: after.x - before.x, y: after.y - before.y };
+    }
+
+    if (moved.x === 0 && moved.y === 0) {
+      return {
+        result: { scrolled: false, moved, warning: SCROLL_NO_MOVE_WARNING },
+        untrusted: false,
+      };
+    }
+    return { result: { scrolled: true, moved }, untrusted: false };
+  }
+
+  /**
+   * The scroll position of the element a wheel at `point` would scroll, or
+   * null when the page does not answer (for example while it navigates).
+   */
+  async #readScrollPosition(
+    tabId: number,
+    point: Point,
+    horizontal: boolean,
+  ): Promise<Point | null> {
+    try {
+      const response = asRecord(
+        await this.#cdp.sendCommand(tabId, 'Runtime.evaluate', {
+          expression: scrollReadExpression(point, horizontal),
+          returnByValue: true,
+        }),
+      );
+      if (asRecord(response?.['exceptionDetails']) !== undefined) return null;
+      const value = asRecord(asRecord(response?.['result'])?.['value']);
+      const x = asNumber(value?.['x']);
+      const y = asNumber(value?.['y']);
+      return x === undefined || y === undefined ? null : { x, y };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Polls briefly for the scroll position to leave `before`; returns the last read. */
+  async #awaitScrollMove(
+    tabId: number,
+    point: Point,
+    horizontal: boolean,
+    before: Point,
+  ): Promise<Point> {
+    let current = before;
+    for (let look = 0; look <= SCROLL_POLL_LOOKS; look += 1) {
+      if (look > 0) {
+        // oxlint-disable-next-line no-await-in-loop
+        await this.#sleep(SCROLL_POLL_MS);
+      }
+      // oxlint-disable-next-line no-await-in-loop
+      const next = await this.#readScrollPosition(tabId, point, horizontal);
+      if (next === null) break;
+      current = next;
+      if (next.x !== before.x || next.y !== before.y) break;
+    }
+    return current;
+  }
+
+  /** Scrolls the resolved target directly; a failure just leaves the position unchanged. */
+  async #scrollByFallback(
+    tabId: number,
+    point: Point,
+    horizontal: boolean,
+    deltaX: number,
+    deltaY: number,
+  ): Promise<void> {
+    try {
+      const response = asRecord(
+        await this.#cdp.sendCommand(tabId, 'Runtime.evaluate', {
+          expression: scrollByExpression(point, horizontal, deltaX, deltaY),
+          returnByValue: true,
+        }),
+      );
+      if (asRecord(response?.['exceptionDetails']) !== undefined) {
+        this.#logger(`scrollBy fallback failed on tab ${tabId}`);
+      }
+    } catch (cause) {
+      this.#logger(`scrollBy fallback failed on tab ${tabId}: ${messageOf(cause)}`);
+    }
   }
 
   // -- eval_js --------------------------------------------------------------

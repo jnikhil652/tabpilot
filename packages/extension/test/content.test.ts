@@ -81,17 +81,26 @@ describe('buildA11yTree', () => {
   });
 
   it('truncates by depth and reports it', () => {
+    // Depth counts emitted (printed) levels only: main = 1, list = 2,
+    // link = 3 (`li` prints nothing). Plain wrapper divs use no depth.
     document.body.innerHTML = `
-      <div><div><div><button>Deep button</button></div></div></div>
+      <main><ul><li><a href="#">Deep link</a></li></ul></main>
     `;
 
     const shallow = buildA11yTree(document, { maxDepth: 2 });
-    expect(shallow.tree).not.toContain('Deep button');
+    expect(shallow.tree).not.toContain('Deep link');
     expect(shallow.truncated).toBe(true);
 
     const deep = buildA11yTree(document, { maxDepth: 10 });
-    expect(deep.tree).toContain('Deep button');
+    expect(deep.tree).toContain('Deep link');
     expect(deep.truncated).toBe(false);
+
+    document.body.innerHTML = `
+      <div><div><div><main><ul><li><a href="#">Deep link</a></li></ul></main></div></div></div>
+    `;
+    const wrapped = buildA11yTree(document, { maxDepth: 3 });
+    expect(wrapped.tree).toContain('Deep link');
+    expect(wrapped.truncated).toBe(false);
   });
 
   it('truncates by character budget', () => {

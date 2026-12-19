@@ -614,8 +614,8 @@ describe('CLI, daemon and native host', () => {
     if (scrollA === undefined || scrollB === undefined) {
       throw new Error('parallel scrolls did not both reach the host');
     }
-    activeHost.respond(scrollA, { scrolled: true });
-    activeHost.respond(scrollB, { scrolled: true });
+    activeHost.respond(scrollA, { scrolled: true, moved: { x: 0, y: 500 } });
+    activeHost.respond(scrollB, { scrolled: true, moved: { x: 0, y: 500 } });
     expect((await parallelA).ok).toBe(true);
     expect((await parallelB).ok).toBe(true);
 

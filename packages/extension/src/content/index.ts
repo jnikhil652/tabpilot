@@ -293,7 +293,12 @@ export function handleContentMessage(
       case 'overlay_show': {
         const agentName = asString(args['agentName'] ?? args['name']) ?? DEFAULT_AGENT_NAME;
         const color = asString(args['color']) ?? DEFAULT_AGENT_COLOR;
-        getOverlay().show(agentName, color);
+        const current = getOverlay();
+        current.show(agentName, color);
+        // overlay_show immediately precedes CDP input (see #moveOverlay):
+        // gate Stop until the click pulse or the safety timeout restores it.
+        // overlay_move re-marks with coordinates; pulseClick restores.
+        current.beginAgentInput();
         return { ok: true, agentName, color };
       }
 

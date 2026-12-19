@@ -11,6 +11,7 @@
 import { isHighRiskAction } from '@tabpilot/protocol';
 
 import { getAccessibleName, getRole } from './a11y-tree';
+import { OVERLAY_ATTR, OVERLAY_ROOT_ID } from './overlay';
 import { refRegistry, type RefRegistry } from './refs';
 
 export interface RefTarget {
@@ -53,15 +54,50 @@ function isPasswordField(el: Element): boolean {
  * Resolve a ref, scroll it to the middle of the viewport and return the CSS-pixel
  * centre plus role/name and the high-risk verdict for the confirmation gate.
  */
-/** What sits on top of `el` at this point, if a click there would miss `el`. */
-function coveringElement(el: Element, x: number, y: number): string | undefined {
-  const doc = el.ownerDocument;
-  if (typeof doc.elementFromPoint !== 'function') return undefined;
-  let hit = doc.elementFromPoint(x, y);
+/** Whether `node` is TabPilot's own overlay (host or anything inside it). */
+function isOverlayNode(node: Node | null): boolean {
+  for (
+    let at: Node | null = node;
+    at !== null;
+    at = at.parentNode ?? (at as ShadowRoot).host ?? null
+  ) {
+    const el = at as Element;
+    if (
+      typeof el.hasAttribute === 'function' &&
+      (el.id === OVERLAY_ROOT_ID || el.hasAttribute(OVERLAY_ATTR))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Pierce shadow roots from a hit-test result down to the deepest element. */
+function pierceShadow(hit: Element | null, x: number, y: number): Element | null {
   while (hit?.shadowRoot) {
     const inner: Element | null = hit.shadowRoot.elementFromPoint(x, y);
     if (inner === null || inner === hit) break;
     hit = inner;
+  }
+  return hit;
+}
+
+/** What sits on top of `el` at this point, if a click there would miss `el`. */
+function coveringElement(el: Element, x: number, y: number): string | undefined {
+  const doc = el.ownerDocument;
+  if (typeof doc.elementFromPoint !== 'function') return undefined;
+  let hit = pierceShadow(doc.elementFromPoint(x, y), x, y);
+  if (hit !== null && isOverlayNode(hit)) {
+    // TabPilot's badge must never be reported (or counted) as covering the
+    // target: look at whatever sits underneath the overlay instead.
+    hit = null;
+    const stack =
+      typeof doc.elementsFromPoint === 'function' ? doc.elementsFromPoint(x, y) : [];
+    for (const candidate of stack) {
+      if (isOverlayNode(candidate)) continue;
+      hit = pierceShadow(candidate, x, y);
+      break;
+    }
   }
   if (hit === null) return undefined;
   // Inside the target, or around it: a wrapper or shadow host passes it on.

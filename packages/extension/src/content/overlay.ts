@@ -5,12 +5,26 @@
  * or merely careless page CSS cannot restyle it. The border and cursor are
  * `pointer-events: none`; only the Stop button is clickable, and it fires the
  * `toggle_kill_switch` runtime message with an explicit stop state.
+ *
+ * While agent input is in progress (`beginAgentInput`, driven by the
+ * `overlay_show`/`overlay_move` content messages just before CDP mouse
+ * events) the whole badge — Stop included — is also `pointer-events: none`:
+ * CDP mouse events are trusted, so without this an agent click at the
+ * top-right corner lands on Stop and trips the kill switch. Pointer events
+ * are restored shortly after the click (`overlay_click`, see
+ * `scheduleAgentInputEnd`) and always within `AGENT_INPUT_SAFETY_MS` of the
+ * last move, so the user can always reach Stop again.
  */
 
 /** Host id — also skipped by the a11y tree / page-text walkers. */
 export const OVERLAY_ROOT_ID = 'tabpilot-overlay-root';
 /** Attribute marker on the host, used to ignore the overlay in page reads. */
 export const OVERLAY_ATTR = 'data-tabpilot-overlay';
+
+/** Delay after an agent click before Stop becomes clickable again. */
+export const AGENT_INPUT_RESTORE_MS = 400;
+/** Safety timeout: Stop is reachable again this long after the last agent move. */
+export const AGENT_INPUT_SAFETY_MS = 3000;
 
 /** Chrome tab-group names mapped to the colours Chrome uses for groups. */
 const TAB_GROUP_COLORS: Record<string, string> = {
@@ -54,6 +68,12 @@ const CSS = `
   letter-spacing: 0.01em;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
   pointer-events: auto;
+}
+.tp-badge.tp-badge-bottom-left {
+  top: auto;
+  bottom: 12px;
+  left: 12px;
+  right: auto;
 }
 .tp-dot {
   width: 8px;
@@ -145,8 +165,13 @@ export class AgentOverlay {
   #host: HTMLElement | null = null;
   #shadow: ShadowRoot | null = null;
   #label: HTMLElement | null = null;
+  #badge: HTMLElement | null = null;
+  #stop: HTMLElement | null = null;
   #cursor: HTMLElement | null = null;
   #pulseTimer: number | null = null;
+  #restoreTimer: number | null = null;
+  #safetyTimer: number | null = null;
+  #agentInputActive = false;
   #agentName: string | null = null;
   #color: string | null = null;
 
@@ -177,6 +202,11 @@ export class AgentOverlay {
 
   get color(): string | null {
     return this.#color;
+  }
+
+  /** Whether agent input is in progress and Stop is gated off. */
+  get agentInputActive(): boolean {
+    return this.#agentInputActive;
   }
 
   #mount(): void {
@@ -213,6 +243,12 @@ export class AgentOverlay {
     stop.type = 'button';
     stop.textContent = 'Stop';
     stop.addEventListener('click', () => {
+      // Belt and braces: the badge is pointer-events:none while agent input
+      // is in progress, so a real click passes through to the page. This
+      // also stops clicks synthesized straight at the button.
+      if (this.#agentInputActive) {
+        return;
+      }
       this.#send({ type: 'toggle_kill_switch', active: true, reason: 'panel' });
     });
 
@@ -228,6 +264,8 @@ export class AgentOverlay {
     this.#host = host;
     this.#shadow = shadow;
     this.#label = label;
+    this.#badge = badge;
+    this.#stop = stop;
     this.#cursor = cursor;
   }
 
@@ -252,21 +290,68 @@ export class AgentOverlay {
     if (this.#host !== null) {
       this.#host.style.display = 'none';
     }
+    this.#endAgentInput();
     this.#clearPulseTimer();
   }
 
   /** Remove the overlay from the DOM for good. */
   destroy(): void {
+    this.#endAgentInput();
     this.#clearPulseTimer();
     this.#host?.remove();
     this.#host = null;
     this.#shadow = null;
     this.#label = null;
+    this.#badge = null;
+    this.#stop = null;
     this.#cursor = null;
+  }
+
+  /**
+   * Mark agent input as in progress: the badge (Stop included) stops
+   * hit-testing so an agent click can never land on Stop. Pointer events
+   * come back via `scheduleAgentInputEnd` after a click, or at the latest
+   * `AGENT_INPUT_SAFETY_MS` after the last call here (e.g. after a hover,
+   * which has no click pulse). When `x`/`y` fall inside the badge, the badge
+   * ducks to the opposite corner for this action.
+   */
+  beginAgentInput(x?: number, y?: number): void {
+    this.#agentInputActive = true;
+    this.#clearRestoreTimer();
+    if (this.#badge !== null) {
+      this.#badge.style.pointerEvents = 'none';
+    }
+    if (this.#stop !== null) {
+      this.#stop.style.pointerEvents = 'none';
+    }
+    if (x !== undefined && y !== undefined) {
+      this.#relocateBadge(x, y);
+    }
+    this.#armSafetyTimer();
+  }
+
+  /**
+   * Restore Stop shortly after an agent click. The delay lets the released
+   * mouse event (and any trailing click dispatch) pass through to the page
+   * before the badge becomes hit-testable again.
+   */
+  scheduleAgentInputEnd(): void {
+    if (!this.#agentInputActive) {
+      return;
+    }
+    this.#clearRestoreTimer();
+    const view = this.#doc.defaultView;
+    if (view !== null) {
+      this.#restoreTimer = view.setTimeout(() => {
+        this.#restoreTimer = null;
+        this.#endAgentInput();
+      }, AGENT_INPUT_RESTORE_MS);
+    }
   }
 
   /** Glide the cursor to viewport coordinates. */
   moveCursor(x: number, y: number): void {
+    this.beginAgentInput(x, y);
     if (this.#cursor === null) {
       return;
     }
@@ -295,12 +380,68 @@ export class AgentOverlay {
         this.#pulseTimer = null;
       }, 450);
     }
+    this.scheduleAgentInputEnd();
+  }
+
+  #endAgentInput(): void {
+    this.#agentInputActive = false;
+    this.#clearRestoreTimer();
+    this.#clearSafetyTimer();
+    if (this.#badge !== null) {
+      this.#badge.style.pointerEvents = '';
+      this.#badge.classList.remove('tp-badge-bottom-left');
+    }
+    if (this.#stop !== null) {
+      this.#stop.style.pointerEvents = '';
+    }
+  }
+
+  /** Duck the badge to the opposite corner when the target is underneath it. */
+  #relocateBadge(x: number, y: number): void {
+    const badge = this.#badge;
+    if (badge === null) {
+      return;
+    }
+    const rect = badge.getBoundingClientRect();
+    const inside =
+      rect.width > 0 &&
+      rect.height > 0 &&
+      x >= rect.left &&
+      x <= rect.right &&
+      y >= rect.top &&
+      y <= rect.bottom;
+    badge.classList.toggle('tp-badge-bottom-left', inside);
+  }
+
+  #armSafetyTimer(): void {
+    this.#clearSafetyTimer();
+    const view = this.#doc.defaultView;
+    if (view !== null) {
+      this.#safetyTimer = view.setTimeout(() => {
+        this.#safetyTimer = null;
+        this.#endAgentInput();
+      }, AGENT_INPUT_SAFETY_MS);
+    }
   }
 
   #clearPulseTimer(): void {
     if (this.#pulseTimer !== null) {
       this.#doc.defaultView?.clearTimeout(this.#pulseTimer);
       this.#pulseTimer = null;
+    }
+  }
+
+  #clearRestoreTimer(): void {
+    if (this.#restoreTimer !== null) {
+      this.#doc.defaultView?.clearTimeout(this.#restoreTimer);
+      this.#restoreTimer = null;
+    }
+  }
+
+  #clearSafetyTimer(): void {
+    if (this.#safetyTimer !== null) {
+      this.#doc.defaultView?.clearTimeout(this.#safetyTimer);
+      this.#safetyTimer = null;
     }
   }
 }

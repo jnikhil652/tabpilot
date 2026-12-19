@@ -16,7 +16,10 @@
  * - Hidden nodes (`display:none`, `visibility:hidden`, `aria-hidden="true"`,
  *   `hidden`, `inert`, script/style/template…) are not visited at all.
  * - Password inputs are never read: their value is always `[password redacted]`.
- * - `maxDepth` / `maxChars` bound the output; `truncated` reports a cut.
+ * - `maxDepth` bounds the emitted tree (printed-line indentation), so plain
+ *   wrapper elements that print nothing do not consume depth. A separate hard
+ *   cap on raw DOM depth (512) is a recursion safety limit only.
+ *   `truncated` reports a cut by either limit (or by `maxChars`).
  */
 
 import { OVERLAY_ATTR, OVERLAY_ROOT_ID } from './overlay';
@@ -25,7 +28,11 @@ import { refRegistry, type RefRegistry } from './refs';
 export interface A11yTreeOptions {
   /** Emit only interactive elements (form controls, links, buttons…). */
   interactiveOnly?: boolean;
-  /** Maximum nesting depth below the traversal root. Default 15. */
+  /**
+   * Maximum depth of the emitted tree (printed-line indentation level,
+   * 1-based from the first emitted line). Plain wrapper elements that print
+   * nothing do not consume depth. Default 15.
+   */
   maxDepth?: number;
   /** Maximum characters in `tree`. Default 24000. */
   maxChars?: number;
@@ -42,6 +49,8 @@ export interface A11yTreeResult {
 }
 
 const DEFAULT_MAX_DEPTH = 15;
+/** Recursion safety limit on raw DOM depth; unrelated to `maxDepth`. */
+const MAX_DOM_DEPTH = 512;
 const DEFAULT_MAX_CHARS = 24_000;
 const MAX_TEXT_CHARS = 200;
 const INDENT = '  ';
@@ -102,6 +111,8 @@ const REF_ROLES = new Set([
   'meter',
   'status',
   'tabpanel',
+  'article',
+  'feed',
 ]);
 
 /** Roles that produce a line in the output at all. */
@@ -261,6 +272,8 @@ export function getRole(el: Element): string | undefined {
       return 'meter';
     case 'OUTPUT':
       return 'status';
+    case 'ARTICLE':
+      return 'article';
     case 'FIGURE':
       return 'figure';
     case 'HR':
@@ -502,6 +515,26 @@ function describeState(el: Element): string[] {
   return parts;
 }
 
+/**
+ * Nodes assigned to a `<slot>`, flattened through nested slots. Empty when
+ * the slot has no assigned nodes (callers then use its fallback children) or
+ * when `assignedNodes` is unavailable / throws (slot outside a shadow root).
+ */
+function slotAssignedNodes(el: Element): Node[] {
+  if (el.tagName !== 'SLOT') {
+    return [];
+  }
+  const slot = el as HTMLSlotElement;
+  if (typeof slot.assignedNodes !== 'function') {
+    return [];
+  }
+  try {
+    return slot.assignedNodes({ flatten: true });
+  } catch {
+    return [];
+  }
+}
+
 /** Walk all elements below `root` (light DOM, open shadow roots, iframes). */
 export function collectElements(root: Document | Element): Element[] {
   const found: Element[] = [];
@@ -523,6 +556,17 @@ export function collectElements(root: Document | Element): Element[] {
           }
         } catch {
           // Cross-origin frame: not readable from this content script.
+        }
+        return;
+      }
+
+      // A <slot> in a shadow root shows its assigned light-DOM nodes, not
+      // its fallback children. Light children of a shadow host are only
+      // reached through the shadow tree, so assigned nodes are visited once.
+      const assigned = slotAssignedNodes(el);
+      if (assigned.length > 0) {
+        for (const assignedNode of assigned) {
+          visit(assignedNode);
         }
         return;
       }
@@ -616,21 +660,27 @@ export function buildA11yTree(
     return true;
   };
 
-  const visitChildren = (parent: Node, depth: number): boolean => {
+  // `domDepth` is the raw DOM nesting level, hard-capped at MAX_DOM_DEPTH as
+  // a recursion safety limit. `emittedDepth` is the depth of the nearest
+  // emitted ancestor (0 when there is none): a node that emits prints at
+  // emittedDepth + 1, and only then do its children inherit the deeper level.
+  // Plain wrappers that print nothing therefore consume no emitted depth.
+  const visitChildren = (parent: Node, domDepth: number, emittedDepth: number): boolean => {
     for (const child of Array.from(parent.childNodes)) {
-      if (!visit(child, depth)) {
+      if (!visit(child, domDepth + 1, emittedDepth)) {
         return false;
       }
     }
     return true;
   };
 
-  const visit = (node: Node, depth: number): boolean => {
+  const visit = (node: Node, domDepth: number, emittedDepth: number): boolean => {
+    if (domDepth > MAX_DOM_DEPTH) {
+      ctx.truncated = true;
+      return true;
+    }
+
     if (node.nodeType === TEXT_NODE) {
-      if (depth > ctx.maxDepth) {
-        ctx.truncated = true;
-        return true;
-      }
       if (ctx.interactiveOnly) {
         return true;
       }
@@ -642,12 +692,17 @@ export function buildA11yTree(
       if (node.parentElement?.tagName === 'LABEL') {
         return true;
       }
+      const ownDepth = emittedDepth + 1;
+      if (ownDepth > ctx.maxDepth) {
+        ctx.truncated = true;
+        return true;
+      }
       const shown = text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}...` : text;
-      return emit(`${INDENT.repeat(Math.max(0, depth - 1))}text ${quote(shown)}`);
+      return emit(`${INDENT.repeat(Math.max(0, ownDepth - 1))}text ${quote(shown)}`);
     }
 
     if (node.nodeType === DOCUMENT_NODE || node.nodeType === FRAGMENT_NODE) {
-      return visitChildren(node, depth);
+      return visitChildren(node, domDepth, emittedDepth);
     }
 
     if (node.nodeType !== ELEMENT_NODE) {
@@ -656,10 +711,6 @@ export function buildA11yTree(
 
     const el = node as Element;
     if (isHidden(el)) {
-      return true;
-    }
-    if (depth > ctx.maxDepth) {
-      ctx.truncated = true;
       return true;
     }
 
@@ -671,7 +722,14 @@ export function buildA11yTree(
       (!ctx.interactiveOnly || interactive);
 
     let name = '';
+    let childEmittedDepth = emittedDepth;
     if (shouldEmit && role !== undefined) {
+      const ownDepth = emittedDepth + 1;
+      if (ownDepth > ctx.maxDepth) {
+        ctx.truncated = true;
+        return true;
+      }
+      childEmittedDepth = ownDepth;
       name = getAccessibleName(el, {
         textFallback: NAME_FROM_CONTENT_ROLES.has(role),
       });
@@ -695,13 +753,13 @@ export function buildA11yTree(
       }
       segments.push(...describeState(el));
 
-      const line = `${INDENT.repeat(Math.max(0, depth - 1))}${segments.join(' ')}`;
+      const line = `${INDENT.repeat(Math.max(0, ownDepth - 1))}${segments.join(' ')}`;
       if (!emit(line)) {
         return false;
       }
     }
 
-    const nextDepth = depth + 1;
+    const childDomDepth = domDepth + 1;
 
     if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
       const frame = el as HTMLIFrameElement;
@@ -712,14 +770,27 @@ export function buildA11yTree(
         frameDoc = null;
       }
       if (frameDoc?.documentElement) {
-        return visit(frameDoc.documentElement, nextDepth);
+        return visit(frameDoc.documentElement, childDomDepth, childEmittedDepth);
+      }
+      return true;
+    }
+
+    // A <slot> in a shadow root shows its assigned light-DOM nodes, not its
+    // fallback children. Light children of a shadow host are only reached
+    // through the shadow tree, so assigned nodes are visited exactly once.
+    const assigned = slotAssignedNodes(el);
+    if (assigned.length > 0) {
+      for (const assignedNode of assigned) {
+        if (!visit(assignedNode, childDomDepth, childEmittedDepth)) {
+          return false;
+        }
       }
       return true;
     }
 
     const shadow = el.shadowRoot;
     if (shadow !== null) {
-      return visitChildren(shadow, nextDepth);
+      return visitChildren(shadow, domDepth, childEmittedDepth);
     }
 
     // Skip text nodes that merely repeat the element's accessible name
@@ -729,14 +800,14 @@ export function buildA11yTree(
       if (child.nodeType === TEXT_NODE && collapse(child.nodeValue ?? '') === name) {
         continue;
       }
-      if (!visit(child, nextDepth)) {
+      if (!visit(child, childDomDepth, childEmittedDepth)) {
         return false;
       }
     }
     return true;
   };
 
-  visit(scope, 1);
+  visit(scope, 1, 0);
 
   return {
     tree: ctx.lines.join('\n'),

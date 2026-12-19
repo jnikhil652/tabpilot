@@ -17,6 +17,10 @@ import { TabPilotErrorCode } from '@tabpilot/protocol';
 import { NEXT_STEPS, ToolError } from './errors.js';
 
 export const DEFAULT_SESSION_CLEANUP_MS = 10 * 60 * 1000;
+/** Wait this long for `tabs.remove` before treating a hang as a leave prompt. */
+export const TABS_CLOSE_PROMPT_GRACE_MS = 3_000;
+/** Give up closing a tab after this long in total. */
+export const TABS_CLOSE_TIMEOUT_MS = 10_000;
 
 export type TabGroupColor =
   | 'grey'
@@ -80,6 +84,20 @@ export interface SessionTab {
 
 export interface SessionTabList {
   tabs: SessionTab[];
+}
+
+/** Optional debugger hooks for `tabsClose`; the tool dispatcher supplies them. */
+export interface TabsCloseOptions {
+  /** Attach the debugger (enabling the Page domain) before removing the tab. */
+  ensureDebuggerAttached?: (tabId: number) => Promise<void>;
+  /** Accept a "Leave site?" prompt blocking the close. Called at most once. */
+  acceptLeavePrompt?: (tabId: number) => Promise<void>;
+  /** Whether accepting a leave prompt is allowed for this tab (never during a handoff). */
+  canAcceptLeavePrompt?: (tabId: number) => boolean;
+  /** How long to wait for the prompt before accepting it. Default 3000 ms. */
+  promptGraceMs?: number;
+  /** How long to wait in total for the tab to close. Default 10000 ms. */
+  totalTimeoutMs?: number;
 }
 
 export interface SessionMeta {
@@ -325,6 +343,26 @@ function tabIdOf(tab: TabLike, action: string): number {
   return tab.id;
 }
 
+/** Race `promise` against a timer. Rejects when `promise` rejects. */
+async function raceTimer<T>(
+  promise: Promise<T>,
+  ms: number,
+): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve({ timedOut: true }), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        return resolve({ timedOut: false, value });
+      },
+      (cause: unknown) => {
+        clearTimeout(timer);
+        return reject(cause);
+      },
+    );
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Manager
 // ---------------------------------------------------------------------------
@@ -485,13 +523,58 @@ export class TabGroupManager {
     throw tabNotInSessionError(tabId);
   }
 
-  async tabsClose(sessionId: string, tabId: number): Promise<{ closed: true }> {
+  async tabsClose(
+    sessionId: string,
+    tabId: number,
+    options: TabsCloseOptions = {},
+  ): Promise<{ closed: true }> {
     await this.assertTabInSession(sessionId, tabId);
     const tabsApi = this.#tabs();
     if (tabsApi.remove === undefined) {
       throw this.#unavailable('chrome.tabs.remove');
     }
-    await tabsApi.remove(tabId);
+    // With the debugger attached and Page enabled, a leave prompt can be
+    // answered over CDP. Pages Chrome will not debug just close as before.
+    if (options.ensureDebuggerAttached !== undefined) {
+      try {
+        await options.ensureDebuggerAttached(tabId);
+      } catch (cause) {
+        this.#logger(
+          `could not attach debugger before closing tab ${tabId}: ${messageOf(cause)}`,
+        );
+      }
+    }
+    const remove = tabsApi.remove(tabId);
+    // A close that gives up below must not surface a late rejection.
+    remove.catch(() => undefined);
+    const graceMs = options.promptGraceMs ?? TABS_CLOSE_PROMPT_GRACE_MS;
+    const totalMs = Math.max(graceMs, options.totalTimeoutMs ?? TABS_CLOSE_TIMEOUT_MS);
+    const first = await raceTimer(remove, graceMs);
+    if (first.timedOut) {
+      // `chrome.tabs.remove` does not settle while Chrome shows the prompt.
+      let canAccept = options.acceptLeavePrompt !== undefined;
+      try {
+        canAccept = options.canAcceptLeavePrompt?.(tabId) ?? canAccept;
+      } catch {
+        canAccept = false;
+      }
+      if (canAccept && options.acceptLeavePrompt !== undefined) {
+        try {
+          await options.acceptLeavePrompt(tabId);
+        } catch {
+          // No dialog is showing; keep waiting for the close.
+        }
+      }
+      const second = await raceTimer(remove, totalMs - graceMs);
+      if (second.timedOut) {
+        throw new ToolError(
+          TabPilotErrorCode.APPROVAL_TIMEOUT,
+          "The tab is waiting on a 'Leave site?' prompt and did not close",
+          'Answer the prompt with `dialog accept` or ask the user, then call tabs_close again',
+          { tabId },
+        );
+      }
+    }
     const session = this.#sessions.get(sessionId);
     session?.tabs.delete(tabId);
     if (session?.currentTabId === tabId) delete session.currentTabId;

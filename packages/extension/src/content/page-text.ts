@@ -1,10 +1,13 @@
 /**
  * Readability-style main-text extraction for `get_page_text`.
  *
- * Prefers `<article>`, then `<main>`, then `[role="main"]`, and otherwise falls
- * back to `<body>`. Navigation, headers, footers, asides and scripts are
- * dropped. Text is whitespace-collapsed and paginated with a character cursor so
- * an agent can page through a long document without blowing its context.
+ * Prefers a single dominant `<article>`, then `<main>`, then `[role="main"]`,
+ * and otherwise falls back to `<body>`. On feed pages with several meaningful
+ * articles (timelines, search results) the articles' nearest common ancestor
+ * inside a main landmark is used instead, so every item's text is returned.
+ * Navigation, headers, footers, asides and scripts are dropped. Text is
+ * whitespace-collapsed and paginated with a character cursor so an agent can
+ * page through a long document without blowing its context.
  */
 
 import { OVERLAY_ATTR, OVERLAY_ROOT_ID } from './overlay';
@@ -94,27 +97,111 @@ const BLOCK_TAGS = new Set([
   'UL',
 ]);
 
-/** Pick the densest main-content candidate, else the body. */
-function selectMainContent(doc: Document): Element {
-  for (const selector of ['article', 'main', '[role="main"]']) {
-    const candidates = Array.from(doc.querySelectorAll(selector));
-    if (candidates.length === 0) {
-      continue;
+/** A single article is treated as the main content when it clearly dominates. */
+const DOMINANT_ARTICLE_SHARE = 0.6;
+
+function trimmedTextLength(el: Element): number {
+  return (el.textContent ?? '').trim().length;
+}
+
+/** True when another `<article>` wraps this one; nested articles count as part of the outer one. */
+function hasArticleAncestor(el: Element): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    if (parent.tagName === 'ARTICLE') {
+      return true;
     }
-    let best = candidates[0];
-    let bestLength = best === undefined ? 0 : (best.textContent ?? '').length;
-    for (const candidate of candidates) {
-      const length = (candidate.textContent ?? '').length;
-      if (length > bestLength) {
-        best = candidate;
-        bestLength = length;
-      }
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+/** True when a stripped ancestor (nav, aside, …) would drop this element's text anyway. */
+function hasStrippedAncestor(el: Element): boolean {
+  let parent = el.parentElement;
+  while (parent !== null) {
+    if (isStrippedElement(parent)) {
+      return true;
     }
-    if (best !== undefined && bestLength > 0) {
-      return best;
+    parent = parent.parentElement;
+  }
+  return false;
+}
+
+/** Top-level articles with text, ignoring nested ones and ones in stripped subtrees. */
+function topLevelArticles(doc: Document): Element[] {
+  return Array.from(doc.querySelectorAll('article')).filter(
+    (el) => !hasArticleAncestor(el) && !hasStrippedAncestor(el) && trimmedTextLength(el) > 0,
+  );
+}
+
+/** The nearest element that contains every given element (itself included). */
+function nearestCommonAncestor(elements: Element[]): Element | null {
+  const first = elements[0];
+  if (first === undefined) {
+    return null;
+  }
+  for (let node: Element | null = first; node !== null; node = node.parentElement) {
+    if (elements.every((el) => node === el || node.contains(el))) {
+      return node;
     }
   }
-  return doc.body ?? doc.documentElement;
+  return null;
+}
+
+/** Longest element matching `selector` that has text, if any. */
+function longestWithText(doc: Document, selector: string): Element | undefined {
+  let best: Element | undefined;
+  let bestLength = 0;
+  for (const candidate of Array.from(doc.querySelectorAll(selector))) {
+    const length = trimmedTextLength(candidate);
+    if (length > bestLength) {
+      best = candidate;
+      bestLength = length;
+    }
+  }
+  return best;
+}
+
+/** Longest `<main>` / `[role="main"]` landmark, or the body when there is none. */
+function pickMainContainer(doc: Document): Element {
+  return longestWithText(doc, 'main') ?? longestWithText(doc, '[role="main"]') ?? doc.body ?? doc.documentElement;
+}
+
+/**
+ * Pick the main-content element.
+ *
+ * A lone `<article>` wins outright, as does one holding at least 60% of the
+ * article text (the rest are then small related-link items). When several
+ * articles each carry meaningful text this is a feed, so the articles' nearest
+ * common ancestor is used when it sits inside a main landmark; otherwise the
+ * usual `<main>` / `[role="main"]` / body fallback applies.
+ */
+function selectMainContent(doc: Document): Element {
+  const articles = topLevelArticles(doc);
+
+  if (articles.length === 1) {
+    return articles[0] as Element;
+  }
+
+  if (articles.length > 1) {
+    const lengths = articles.map(trimmedTextLength);
+    const total = lengths.reduce((sum, length) => sum + length, 0);
+    const maxLength = Math.max(...lengths);
+    if (total > 0 && maxLength / total >= DOMINANT_ARTICLE_SHARE) {
+      return articles[lengths.indexOf(maxLength)] as Element;
+    }
+
+    const ancestor = nearestCommonAncestor(articles);
+    const insideMainLandmark =
+      ancestor !== null &&
+      Array.from(doc.querySelectorAll('main, [role="main"]')).some((landmark) => landmark.contains(ancestor));
+    if (ancestor !== null && insideMainLandmark) {
+      return ancestor;
+    }
+  }
+
+  return pickMainContainer(doc);
 }
 
 function isStrippedElement(el: Element): boolean {

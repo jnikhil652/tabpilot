@@ -307,7 +307,13 @@ export const ScrollInputSchema = z.object({
   x: z.number().optional(),
   y: z.number().optional(),
 });
-export const ScrollOutputSchema = z.object({ scrolled: z.literal(true) });
+export const ScrollOutputSchema = z.object({
+  scrolled: z.boolean(),
+  /** Actual pixels the scroll target moved; `{ x: 0, y: 0 }` when nothing moved. */
+  moved: z.object({ x: z.number(), y: z.number() }),
+  /** Set when `scrolled` is false: the page or element does not scroll further. */
+  warning: z.string().optional(),
+});
 
 export const ReadPageInputSchema = z.object({
   ...tabIdField,
@@ -766,7 +772,8 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   drag: 'Drag from one ref or point to another.',
   type: 'Insert text into the focused element or a ref, optionally submitting. Focuses the editable target, verifies the text landed, and falls back when it does not.',
   key: 'Press a key chord such as cmd+a.',
-  scroll: 'Scroll the page or an element by direction and amount.',
+  scroll:
+    'Scroll the page or an element by direction. amount is in pixels; default 500 (about half a screen).',
   read_page: 'Read a compact accessibility tree with ref ids.',
   find: 'Fuzzy-match role, name, text, placeholder, or label and return refs.',
   get_page_text: 'Read the main page text, truncated, with a cursor for the next page.',

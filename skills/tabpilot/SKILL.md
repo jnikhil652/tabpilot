@@ -170,6 +170,8 @@ Play Console; `flow pack install <name>` adds them. Flows can also use `{{inputs
 
 `read_page` returns a compact accessibility tree with `ref_N` ids. `find` ranks elements by role, name, text, placeholder, or label and returns refs. Click, type, hover, drag, scroll, and `form_input` should use those refs.
 
+For `scroll`, `amount` is in pixels (default 500), and with no `--ref` or `x`/`y` it scrolls at the middle of the viewport. Check `moved` and `warning` in the result; when nothing moved, pass `--ref` of the scrollable list.
+
 Use raw `x,y` only when no ref exists. Screenshot pixels are not CSS pixels. The screenshot result includes a scale factor (`scale`). Multiply screenshot coordinates by that scale factor before passing them as `x,y`.
 
 A screenshot, a large tree, or other bulky result is stored by the daemon. You get a short handle and a summary. Read the bytes with `tabpilot fetch <handle>` only when you actually need them.
