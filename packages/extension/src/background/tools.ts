@@ -65,6 +65,17 @@ import {
 export const MAX_SCREENSHOT_WIDTH = 1280;
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 export const DEFAULT_NAVIGATION_TIMEOUT_MS = 20_000;
+/** How long a content-script call may wait before the page is declared not answering. */
+export const CONTENT_MESSAGE_TIMEOUT_MS = 20_000;
+/** How long the one wake retry of a content-script call may wait. */
+export const CONTENT_RETRY_TIMEOUT_MS = 10_000;
+/** Error shown when a content-script call times out, wake retry included. */
+const CONTENT_TIMEOUT_MESSAGE =
+  'The page did not answer in 20 s (it may be frozen, discarded or still loading)';
+/** How often a background tab may be woken at most, per tab. */
+const WAKE_THROTTLE_MS = 5_000;
+/** How long to wait for a discarded tab to finish reloading. */
+export const DISCARDED_RELOAD_TIMEOUT_MS = 15_000;
 /** How long `file_upload` waits for `Page.fileChooserOpened` after clicking. */
 export const FILE_CHOOSER_TIMEOUT_MS = 1_500;
 const NETWORK_IDLE_QUIET_MS = 500;
@@ -110,6 +121,8 @@ const CLICK_SETTLE_LOOKS = 20;
 /** Poll for the scroll position to change after a wheel, up to about 300 ms. */
 const SCROLL_POLL_MS = 50;
 const SCROLL_POLL_LOOKS = 6;
+/** Give up waiting for the wheel itself after this long; the scrollBy fallback still runs. */
+const SCROLL_WHEEL_TIMEOUT_MS = 1_500;
 const SCROLL_NO_MOVE_WARNING =
   'Nothing moved: the page or element under the point is already at the end or does not scroll. ' +
   'Pass --ref of the scrollable list or x/y over it.';
@@ -163,6 +176,8 @@ interface TabDetailsLike {
   active?: boolean;
   groupId?: number;
   windowId?: number;
+  discarded?: boolean;
+  autoDiscardable?: boolean;
 }
 
 interface TabsApi {
@@ -172,7 +187,10 @@ interface TabsApi {
     options?: { frameId?: number },
   ): Promise<unknown>;
   get?(tabId: number): Promise<TabDetailsLike>;
-  update?(tabId: number, props: { url?: string }): Promise<TabDetailsLike>;
+  update?(
+    tabId: number,
+    props: { url?: string; active?: boolean; autoDiscardable?: boolean },
+  ): Promise<TabDetailsLike>;
   goBack?(tabId: number): Promise<void>;
   goForward?(tabId: number): Promise<void>;
   reload?(tabId: number, props?: { bypassCache?: boolean }): Promise<void>;
@@ -304,6 +322,18 @@ function cdpError(message: string): ToolError {
     `debugger error — ${message}`,
     NEXT_STEPS.retryCdp,
   );
+}
+
+function contentTimeoutError(): ToolError {
+  return new ToolError(
+    TabPilotErrorCode.CDP_ERROR,
+    CONTENT_TIMEOUT_MESSAGE,
+    'Call navigate with direction reload, then retry',
+  );
+}
+
+function isContentTimeout(cause: unknown): boolean {
+  return cause instanceof ToolError && cause.message === CONTENT_TIMEOUT_MESSAGE;
 }
 
 /**
@@ -574,6 +604,8 @@ export class ToolDispatcher {
   readonly #lastReads = new Map<string, { page: string; options: string; tree: string }>();
   /** Tabs the user is working in. */
   readonly #handoffTabs = new Set<number>();
+  /** Last lifecycle wake per tab, so busy sessions do not spam CDP. */
+  readonly #lastWakeAt = new Map<number, number>();
   #killSwitch = false;
 
   constructor(options: ToolDispatcherOptions) {
@@ -1815,7 +1847,14 @@ export class ToolDispatcher {
     const horizontal = deltaX !== 0;
 
     const before = await this.#readScrollPosition(tabId, point, horizontal);
-    await this.#cdp.sendCommand(tabId, 'Input.dispatchMouseEvent', {
+
+    // The wheel is best-effort: some Chrome builds fail `mouseWheel` with
+    // "Detached while handling command." even though clicks on the same tab
+    // work. Race it against a short timer, log any failure, and let the
+    // measure-then-scrollBy path below report what actually moved.
+    let wheelFailed = false;
+    let wheelCause: unknown = null;
+    const wheel = this.#cdp.sendCommand(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x: point.x,
       y: point.y,
@@ -1824,12 +1863,40 @@ export class ToolDispatcher {
       button: 'none',
       buttons: 0,
     });
+    wheel.catch(() => undefined); // A late rejection must not surface as unhandled.
+    let wheelTimer: ReturnType<typeof setTimeout> | undefined;
+    const wheelTimedOut = new Promise<never>((_resolve, reject) => {
+      wheelTimer = setTimeout(() => {
+        reject(
+          new CdpError(
+            `Input.dispatchMouseEvent failed — timed out after ${SCROLL_WHEEL_TIMEOUT_MS} ms`,
+          ),
+        );
+      }, SCROLL_WHEEL_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([wheel, wheelTimedOut]);
+    } catch (cause) {
+      wheelFailed = true;
+      wheelCause = cause;
+      this.#logger(`scroll wheel failed on tab ${tabId}: ${messageOf(cause)}`);
+    } finally {
+      if (wheelTimer !== undefined) {
+        clearTimeout(wheelTimer);
+      }
+    }
     await this.#recordGif(tabId, {
       kind: 'scroll',
       direction,
       x: point.x,
       y: point.y,
     });
+
+    // With no position read and no wheel answer there is nothing to measure
+    // against, so surface the wheel's own error as before.
+    if (before === null && wheelFailed) {
+      throw wheelCause;
+    }
 
     // Until the position can be read, assume the wheel landed; the checks
     // below replace that assumption with the measured movement.
@@ -2972,18 +3039,99 @@ export class ToolDispatcher {
 
   async #openTab(args: Record<string, unknown>, context: ToolContext): Promise<number> {
     const requested = asNumber(args['tabId']);
+    let tabId: number;
     if (requested !== undefined) {
       await this.#tabGroups.assertTabInSession(context.sessionId, requested);
       this.#tabGroups.setCurrentTab(context.sessionId, requested);
-      return requested;
+      tabId = requested;
+    } else {
+      const { tabs } = await this.#tabGroups.tabsContext(context.sessionId);
+      const active = tabs.find((tab) => tab.active) ?? tabs[0];
+      if (active === undefined) {
+        throw tabNotInSessionError();
+      }
+      tabId = active.tabId;
     }
+    await this.#wakeTab(tabId);
+    return tabId;
+  }
 
-    const { tabs } = await this.#tabGroups.tabsContext(context.sessionId);
-    const active = tabs.find((tab) => tab.active) ?? tabs[0];
-    if (active === undefined) {
-      throw tabNotInSessionError();
+  /**
+   * Make a tab runnable before the caller works in it. A discarded tab has
+   * no content script, so reload it and wait for the load. A background tab
+   * Chrome may have frozen (memory saver), so ask CDP to mark it active
+   * again — a frozen page loads but never runs. Best effort when the read
+   * itself fails: the caller's own tab read or the content timeout will
+   * surface a real problem.
+   */
+  async #wakeTab(tabId: number): Promise<void> {
+    const tabsApi = this.#tabs();
+    const get = tabsApi.get;
+    if (typeof get !== 'function') {
+      return;
     }
-    return active.tabId;
+    let tab: TabDetailsLike;
+    try {
+      tab = await get.call(tabsApi, tabId);
+    } catch {
+      return;
+    }
+    const reload = tabsApi.reload;
+    if (tab.discarded === true && typeof reload === 'function') {
+      await this.#waitForNavigation(
+        tabId,
+        async () => {
+          await reload.call(tabsApi, tabId);
+        },
+        DISCARDED_RELOAD_TIMEOUT_MS,
+      );
+    }
+    // The active tab is already running; only background tabs can be frozen.
+    if (tab.active === true) {
+      return;
+    }
+    const now = this.#now();
+    const last = this.#lastWakeAt.get(tabId);
+    if (last !== undefined && now - last < WAKE_THROTTLE_MS) {
+      return;
+    }
+    this.#lastWakeAt.set(tabId, now);
+    await this.#sendWake(tabId);
+  }
+
+  /**
+   * Ask Chrome to mark a frozen page active again. Best effort: internal
+   * pages reject it and an active page does not need it, so failures are
+   * only logged.
+   */
+  async #sendWake(tabId: number): Promise<void> {
+    try {
+      await this.#cdp.attach(tabId);
+      await this.#cdp.sendCommand(tabId, 'Page.setWebLifecycleState', { state: 'active' });
+    } catch (cause) {
+      this.#logger(`waking tab ${tabId} failed: ${messageOf(cause)}`);
+    }
+  }
+
+  /**
+   * Wake a tab whose content call just timed out, for the one retry. The
+   * active tab gets no CDP call; when its state cannot be read, wake anyway.
+   */
+  async #wakeForRetry(tabId: number): Promise<void> {
+    const tabsApi = this.#tabs();
+    const get = tabsApi.get;
+    if (typeof get === 'function') {
+      try {
+        const tab = await get.call(tabsApi, tabId);
+        if (tab.active === true) {
+          return;
+        }
+      } catch {
+        // Fall through and wake: the timeout already says it is stuck.
+      }
+    }
+    this.#lastWakeAt.set(tabId, this.#now());
+    await this.#sendWake(tabId);
   }
 
   async #gateOrigin(
@@ -3028,9 +3176,24 @@ export class ToolDispatcher {
     }
     let response: unknown;
     try {
-      response = await sendMessage.call(this.#chrome.tabs, tabId, { type, args }, { frameId: 0 });
+      response = await this.#contentOnce(tabId, type, args, CONTENT_MESSAGE_TIMEOUT_MS);
     } catch (cause) {
-      throw cdpError(`content script is not reachable in tab ${tabId} — ${messageOf(cause)}`);
+      if (!isContentTimeout(cause)) {
+        throw cdpError(`content script is not reachable in tab ${tabId} — ${messageOf(cause)}`);
+      }
+      // A frozen page never answers until Chrome marks it active again, so
+      // wake it and ask once more before giving up.
+      await this.#wakeForRetry(tabId);
+      try {
+        response = await this.#contentOnce(tabId, type, args, CONTENT_RETRY_TIMEOUT_MS);
+      } catch (retryCause) {
+        if (isContentTimeout(retryCause)) {
+          throw retryCause;
+        }
+        throw cdpError(
+          `content script is not reachable in tab ${tabId} — ${messageOf(retryCause)}`,
+        );
+      }
     }
     const record = asRecord(response);
     if (record === undefined) {
@@ -3040,6 +3203,41 @@ export class ToolDispatcher {
       throw invalidArgs(String(record['error'] ?? `${type} failed in the page`));
     }
     return record;
+  }
+
+  /** One content-script ask, raced against `timeoutMs` (see `#content`). */
+  async #contentOnce(
+    tabId: number,
+    type: string,
+    args: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<unknown> {
+    const sendMessage = this.#tabs().sendMessage;
+    if (sendMessage === undefined) {
+      throw cdpError('chrome.tabs.sendMessage is unavailable');
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // A discarded or frozen page never answers, so race the message
+    // against a timer instead of hanging until the daemon gives up.
+    const pending = (async (): Promise<unknown> =>
+      sendMessage.call(this.#chrome.tabs, tabId, { type, args }, { frameId: 0 }))();
+    // A late rejection after the timeout must not surface as unhandled.
+    pending.catch(() => undefined);
+    try {
+      return await Promise.race([
+        pending,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(contentTimeoutError());
+          }, timeoutMs);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   async #offscreenMessage(message: Record<string, unknown>): Promise<Record<string, unknown>> {

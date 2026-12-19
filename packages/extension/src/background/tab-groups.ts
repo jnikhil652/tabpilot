@@ -225,6 +225,8 @@ interface TabLike {
   active?: boolean;
   groupId?: number;
   windowId?: number;
+  discarded?: boolean;
+  autoDiscardable?: boolean;
 }
 
 interface TabsQuery {
@@ -239,7 +241,10 @@ interface TabsApi {
   query?(info: TabsQuery): Promise<TabLike[]>;
   remove?(tabId: number | number[]): Promise<void>;
   group?(options: { tabIds: number[]; groupId?: number }): Promise<number>;
-  update?(tabId: number, props: { url?: string; active?: boolean }): Promise<TabLike>;
+  update?(
+    tabId: number,
+    props: { url?: string; active?: boolean; autoDiscardable?: boolean },
+  ): Promise<TabLike>;
 }
 
 interface WindowLike {
@@ -488,6 +493,7 @@ export class TabGroupManager {
       tab = first;
     }
     const tabId = tabIdOf(tab, 'tabs_create');
+    await this.#markNotAutoDiscardable(tabId);
 
     await this.#placeInGroup(session, tabId);
 
@@ -604,6 +610,7 @@ export class TabGroupManager {
 
     const session = this.#session(sessionId, meta);
     const tab = await this.#requireTab(tabId, 'tabs_adopt');
+    await this.#markNotAutoDiscardable(tabId);
 
     await this.#placeInGroup(session, tabId);
 
@@ -863,6 +870,25 @@ export class TabGroupManager {
 
   #tabs(): TabsApi {
     return this.#chrome.tabs ?? {};
+  }
+
+  /**
+   * Keep Chrome's memory saver from discarding a background tab we own.
+   * Best effort: a failure here must never fail create or adopt. Called as
+   * a method on the tabs object, since unbound Chrome API calls throw.
+   */
+  async #markNotAutoDiscardable(tabId: number): Promise<void> {
+    const tabsApi = this.#tabs();
+    if (typeof tabsApi.update !== 'function') {
+      return;
+    }
+    try {
+      await tabsApi.update(tabId, { autoDiscardable: false });
+    } catch (cause) {
+      this.#logger(
+        `could not disable auto-discard for tab ${tabId}: ${messageOf(cause)}`,
+      );
+    }
   }
 
   #shareStateFor(tab: TabLike, tabId: number): ActiveTabShare {

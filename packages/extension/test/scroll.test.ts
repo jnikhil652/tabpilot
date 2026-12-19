@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ScrollOutputSchema, type ToolName } from '@tabpilot/protocol';
+import { ScrollOutputSchema, TabPilotErrorCode, type ToolName } from '@tabpilot/protocol';
 
 import { ApprovalManager } from '../src/background/approvals';
 import { CdpManager } from '../src/background/cdp';
@@ -15,6 +15,12 @@ interface DebugCommand {
 interface HarnessOptions {
   /** When false, the wheel does not move the fake page. Default true. */
   wheelMoves?: boolean;
+  /** When true, the wheel command rejects like a detached Chrome build. Default false. */
+  wheelRejects?: boolean;
+  /** When true, the wheel command never answers. Default false. */
+  wheelHangs?: boolean;
+  /** When true, position reads fail so the measured position is unknown. Default false. */
+  positionReadsFail?: boolean;
   /** When false, the scrollBy fallback does not move it either. Default true. */
   scrollByMoves?: boolean;
   viewportWidth?: number;
@@ -90,6 +96,12 @@ function createHarness(options: HarnessOptions = {}) {
           };
         }
         if (method === 'Input.dispatchMouseEvent' && params?.['type'] === 'mouseWheel') {
+          if (options.wheelRejects === true) {
+            throw new Error('Detached while handling command.');
+          }
+          if (options.wheelHangs === true) {
+            return new Promise<unknown>(() => undefined);
+          }
           if (wheelMoves) {
             position.x = clamp(position.x + Number(params['deltaX'] ?? 0), maxX);
             position.y = clamp(position.y + Number(params['deltaY'] ?? 0), maxY);
@@ -98,6 +110,9 @@ function createHarness(options: HarnessOptions = {}) {
         }
         if (method === 'Runtime.evaluate') {
           const expression = String(params?.['expression'] ?? '');
+          if (options.positionReadsFail === true && expression.includes('elementFromPoint') && !expression.includes('scrollBy')) {
+            throw new Error('Detached while handling command.');
+          }
           if (expression.includes('scrollBy')) {
             if (scrollByMoves) {
               position.x = clamp(position.x + deltaFrom(expression, 'left'), maxX);
@@ -164,6 +179,7 @@ describe('scroll', () => {
   const harnesses: Harness[] = [];
 
   afterEach(() => {
+    vi.useRealTimers();
     for (const harness of harnesses) {
       harness.cdp.dispose();
       harness.tabGroups.dispose();
@@ -267,5 +283,47 @@ describe('scroll', () => {
     expect(result.result).toEqual({ scrolled: true, moved: { x: 200, y: 0 } });
     const wheels = wheelCommands(harness.commands);
     expect(wheels[0]?.params).toMatchObject({ deltaX: 200, deltaY: 0 });
+  });
+
+  it('falls back to scrollBy when the wheel command rejects', async () => {
+    const harness = await setup({ wheelRejects: true });
+    harnesses.push(harness);
+
+    const result = await callScroll(harness, { direction: 'down', amount: 300, x: 100, y: 100 });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toEqual({ scrolled: true, moved: { x: 0, y: 300 } });
+    expect(wheelCommands(harness.commands)).toHaveLength(1);
+    expect(scrollByCommands(harness.commands)).toHaveLength(1);
+  });
+
+  it('falls back to scrollBy when the wheel command never answers', async () => {
+    const harness = await setup({ wheelHangs: true });
+    harnesses.push(harness);
+
+    vi.useFakeTimers();
+    try {
+      const pending = callScroll(harness, { direction: 'down', amount: 300, x: 100, y: 100 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await pending;
+
+      expect(result.ok).toBe(true);
+      expect(result.result).toEqual({ scrolled: true, moved: { x: 0, y: 300 } });
+      expect(wheelCommands(harness.commands)).toHaveLength(1);
+      expect(scrollByCommands(harness.commands)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('throws the CDP error when the wheel rejects and the position cannot be read', async () => {
+    const harness = await setup({ wheelRejects: true, positionReadsFail: true });
+    harnesses.push(harness);
+
+    const result = await callScroll(harness, { direction: 'down', amount: 300, x: 100, y: 100 });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe(TabPilotErrorCode.CDP_ERROR);
+    expect(result.error?.message).toContain('Detached while handling command.');
   });
 });
