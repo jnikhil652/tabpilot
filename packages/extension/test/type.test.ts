@@ -9,6 +9,7 @@ import { CdpManager } from '../src/background/cdp';
 import { TabGroupManager } from '../src/background/tab-groups';
 import { ToolDispatcher } from '../src/background/tools';
 import { handleContentMessage, type ContentRequest } from '../src/content/index';
+import { findElements } from '../src/content/find';
 import { RefRegistry } from '../src/content/refs';
 import { TYPE_TARGET_ATTR } from '../src/content/type-target';
 
@@ -22,6 +23,17 @@ interface HarnessOptions {
   insertTextLands?: boolean;
   /** When false, per-character key events do not change the field. Default true. */
   keyEventsLand?: boolean;
+  /** Text goes to whatever has focus, like a real browser, not to the marked field. */
+  landInActive?: boolean;
+  /** Focus jumps here just before insertText lands. */
+  stealFocusOnInsert?: () => HTMLElement | null;
+}
+
+function appendToActive(chunk: string): void {
+  const active = document.activeElement;
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+    active.value += chunk;
+  }
 }
 
 function findMarked(root: ParentNode = document): Element | null {
@@ -63,6 +75,7 @@ function createHarness(options: HarnessOptions = {}) {
   const commands: DebugCommand[] = [];
   const insertTextLands = options.insertTextLands !== false;
   const keyEventsLand = options.keyEventsLand !== false;
+  const land = options.landInActive === true ? appendToActive : appendToMarked;
   const registry = new RefRegistry();
   const tabs = new Map<number, { id: number; url: string; title: string; groupId: number }>();
   let nextTabId = 1;
@@ -128,15 +141,16 @@ function createHarness(options: HarnessOptions = {}) {
         params?: Record<string, unknown>,
       ): Promise<unknown> {
         commands.push({ method, ...(params === undefined ? {} : { params }) });
-        if (method === 'Input.insertText' && insertTextLands) {
-          appendToMarked(String(params?.['text'] ?? ''));
+        if (method === 'Input.insertText') {
+          options.stealFocusOnInsert?.()?.focus();
+          if (insertTextLands) land(String(params?.['text'] ?? ''));
         }
         if (
           method === 'Input.dispatchKeyEvent' &&
           params?.['type'] === 'char' &&
           keyEventsLand
         ) {
-          appendToMarked(String(params['text'] ?? ''));
+          land(String(params['text'] ?? ''));
         }
         return {};
       },
@@ -361,6 +375,47 @@ describe('type', () => {
     if (!verified) expect(JSON.stringify(result.result)).toContain('may appear twice');
   });
 
+  it('types nothing when a dialog pulls focus back from a field behind it', async () => {
+    document.body.innerHTML = `
+      <main aria-hidden="true"><textarea id="behind" placeholder="What's happening?"></textarea></main>
+      <div role="dialog"><textarea id="composer" placeholder="What's happening?"></textarea></div>
+    `;
+    const behind = document.querySelector<HTMLTextAreaElement>('#behind');
+    const composer = document.querySelector<HTMLTextAreaElement>('#composer');
+    if (behind === null || composer === null) throw new Error('missing composer');
+    // X's focus trap: anything outside the dialog loses focus on the next tick.
+    behind.addEventListener('focus', () => setTimeout(() => composer.focus(), 0));
+    const harness = createHarness({ landInActive: true });
+    harnesses.push(harness);
+
+    const result = await callType(harness, { ref: harness.registry.assign(behind), text: 'Hello' });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe(TabPilotErrorCode.INVALID_ARGS);
+    expect(result.error?.message).toContain('nothing was typed');
+    expect(composer.value).toBe('');
+    expect(behind.value).toBe('');
+    expect(harness.commands.some((command) => command.method === 'Input.insertText')).toBe(false);
+  });
+
+  it('does not type again when focus moves away while typing', async () => {
+    document.body.innerHTML = '<textarea id="field"></textarea><textarea id="other"></textarea>';
+    const field = document.querySelector<HTMLTextAreaElement>('#field');
+    const other = document.querySelector<HTMLTextAreaElement>('#other');
+    if (field === null || other === null) throw new Error('missing fields');
+    const harness = createHarness({ landInActive: true, stealFocusOnInsert: () => other });
+    harnesses.push(harness);
+
+    const result = await callType(harness, { ref: harness.registry.assign(field), text: 'Hello' });
+
+    expect(result.ok).toBe(true);
+    expect(result.result).toMatchObject({ typed: true, verified: false, method: 'insertText' });
+    expect(String((result.result as Record<string, unknown>)['warning'])).toContain('Focus moved');
+    expect(other.value).toBe('Hello');
+    expect(field.value).toBe('');
+    expect(charEvents(harness.commands)).toHaveLength(0);
+  });
+
   it('returns an error when the field never takes focus', async () => {
     document.body.innerHTML = '<div id="editor" contenteditable="true"></div>';
     const editor = document.querySelector('#editor');
@@ -425,5 +480,20 @@ describe('type', () => {
       false,
     );
     expect(TypeOutputSchema.safeParse(result.result).success).toBe(true);
+  });
+});
+
+describe('find with a dialog open', () => {
+  afterEach(() => document.body.replaceChildren());
+
+  it('puts the field inside the dialog before the hidden one behind it', () => {
+    document.body.innerHTML = `
+      <main aria-hidden="true"><textarea id="behind" placeholder="What's happening?"></textarea></main>
+      <div role="dialog"><textarea id="composer" placeholder="What's happening?"></textarea></div>
+    `;
+    const registry = new RefRegistry();
+    const [first] = findElements(document, "What's happening? text box", { registry });
+    expect(first).toBeDefined();
+    expect(registry.resolve(first?.ref ?? '')).toBe(document.querySelector('#composer'));
   });
 });

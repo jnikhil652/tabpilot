@@ -47,6 +47,12 @@ const EXACT_NAME_BONUS = 200;
 /** Name matches once stopwords are ignored ("Add to cart" vs "add cart"). */
 const MEANINGFUL_EXACT_BONUS = 80;
 const ROLE_BOOST = 48;
+/**
+ * Pages hide what sits behind an open dialog with `aria-hidden` or `inert`.
+ * X keeps a second "What's happening?" box there, and typing into it went to
+ * the dialog's box instead. Such matches stay listed, but after the rest.
+ */
+const HIDDEN_PENALTY = 1000;
 const POSITION_EACH = 12;
 const POSITION_CAP = 24;
 const SYNONYM_SCALE = 0.4;
@@ -484,6 +490,24 @@ function scoreCandidate(parsed: ParsedQuery, fields: Fields): number {
   return score;
 }
 
+/** Inside an `aria-hidden="true"` or `inert` subtree, crossing shadow roots. */
+function insideHiddenSubtree(el: Element): boolean {
+  let current: Element | null = el;
+  while (current !== null) {
+    if (current.getAttribute('aria-hidden') === 'true' || current.hasAttribute('inert')) {
+      return true;
+    }
+    const parent: Element | null = current.parentElement;
+    if (parent !== null) {
+      current = parent;
+      continue;
+    }
+    const root = current.getRootNode();
+    current = root instanceof ShadowRoot ? root.host : null;
+  }
+  return false;
+}
+
 function inLandmark(el: Element, hint: string): boolean {
   let current: Element | null = el;
   while (current !== null) {
@@ -667,6 +691,9 @@ export function findElements(
     }
     if (interactive) {
       score += INTERACTIVE_BOOST;
+    }
+    if (insideHiddenSubtree(el)) {
+      score -= HIDDEN_PENALTY;
     }
     scored.push({ el, score, index: docIndex });
   }

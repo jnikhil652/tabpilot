@@ -861,6 +861,49 @@ describe('TabGroupManager', () => {
     expect((await groups.tabsContext('sess_a3f')).tabs.map((t) => t.tabId)).toEqual([tab.tabId]);
   });
 
+  it('opens the fallback window without focus for a background tab', async () => {
+    const { chromeApi } = createTabChrome();
+    const create = chromeApi.tabs.create.bind(chromeApi.tabs);
+    const windowProps: Array<Record<string, unknown>> = [];
+    const windowless = {
+      ...chromeApi,
+      tabs: { ...chromeApi.tabs, create: () => Promise.reject(new Error('No current window')) },
+      windows: {
+        create: async (props: { url?: string; focused?: boolean }) => {
+          windowProps.push(props);
+          return { tabs: [await create(props)] };
+        },
+      },
+    };
+    const groups = new TabGroupManager({ chromeApi: windowless, cleanupDelayMs: 1_000 });
+    await groups.tabsCreate('sess_a3f', 'https://example.com/', undefined, { agentName: 'codex' });
+    expect(windowProps).toEqual([{ url: 'https://example.com/', focused: false }]);
+  });
+
+  it('opens tabs in the background and sends calls to the current tab', async () => {
+    const { chromeApi } = createTabChrome();
+    const created: Array<{ active?: boolean }> = [];
+    const create = chromeApi.tabs.create.bind(chromeApi.tabs);
+    chromeApi.tabs.create = (async (props: { url?: string; active?: boolean }) => {
+      created.push(props);
+      return create(props);
+    }) as typeof chromeApi.tabs.create;
+    const groups = new TabGroupManager({ chromeApi, cleanupDelayMs: 1_000 });
+    const meta = { agentName: 'codex' };
+    const first = await groups.tabsCreate('sess_a3f', 'https://example.com/one', undefined, meta);
+    const second = await groups.tabsCreate('sess_a3f', 'https://example.com/two', undefined, meta);
+    expect(created.map((props) => props.active)).toEqual([false, false]);
+
+    const current = async () =>
+      (await groups.tabsContext('sess_a3f')).tabs.filter((tab) => tab.active).map((tab) => tab.tabId);
+    expect(await current()).toEqual([second.tabId]);
+    groups.setCurrentTab('sess_a3f', first.tabId);
+    expect(await current()).toEqual([first.tabId]);
+    await groups.tabsClose('sess_a3f', first.tabId);
+    // Falls back to what Chrome reports once the current tab is gone.
+    expect((await groups.tabsContext('sess_a3f')).tabs.map((tab) => tab.tabId)).toEqual([second.tabId]);
+  });
+
   it('isolates sessions and supports create, list, close, adopt and pin', async () => {
     const { chromeApi, groupUpdates, removed } = createTabChrome();
     const groups = new TabGroupManager({ chromeApi, now: () => 10, cleanupDelayMs: 1_000 });

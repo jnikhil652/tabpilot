@@ -180,8 +180,8 @@ CLI subcommands are the primary tool names. MCP uses the same names when it is e
 
 | Tool | What it does |
 |---|---|
-| `tabs_context` | This session's tabs: id, url, title, active. |
-| `tabs_create` | Open a tab inside the session's colour-coded group. |
+| `tabs_context` | This session's tabs: id, url, title, active (`active` marks the session's current tab, the one calls without a tab id go to). |
+| `tabs_create` | Open a tab inside the session's colour-coded group. It opens in the background so it never takes over the tab you are looking at; pass `--active` to bring it to the front. |
 | `tabs_close` | Close a tab that belongs to the session. |
 | `tabs_adopt` | Move an already-open tab into the session group. Pass a tab id, `--active` for the focused tab, or `--url` (optional `--title`). One match needs an approval. Several matches are listed and not adopted. The side panel can share the current tab into a session directly. |
 | `navigate` | URL, back, forward, or reload. Waits for load, then network idle when asked. |
@@ -208,7 +208,7 @@ CLI subcommands are the primary tool names. MCP uses the same names when it is e
 | `list_browsers` | Connected browser profiles with their stable `browserId` and optional `browserAlias`. |
 | `select_browser` | Pin this session to one profile by alias or exact `browserId`. An explicit `browserId` wins if both are given. Unpinned sessions use the most recently registered connected profile, then any connected profile. |
 | `switch_browser` | Pin a profile now, or wait until it connects. Optional `browserId`, `browserAlias`, and `timeoutMs` (default 60s, max 300s). No id or alias waits for a profile that was not connected when the call started. |
-| `dialog` | Read, accept, or dismiss a JavaScript dialog so `alert()` cannot wedge the session. |
+| `dialog` | Read, accept, or dismiss a JavaScript dialog so `alert()` cannot wedge the session. "Leave site?" prompts in TabPilot tabs are accepted automatically, except during a handoff. |
 | `fetch_handle` | Daemon-local. Fetch a large result stored under a handle. Not sent to the extension. |
 
 Global CLI flags: `--session <name>`, `--agent <name>`, `--browser <alias|browserId>`, and `--json <object>`.
@@ -220,6 +220,7 @@ Global CLI flags: `--session <name>`, `--agent <name>`, `--browser <alias|browse
 You stay in control of a `debugger` + `nativeMessaging` + `<all_urls>` extension:
 
 - **Per-site approval.** By default, the first action on a new origin waits (up to 120 seconds) for Allow once, Allow for this agent, Always, or Block.
+- **Notifications.** When TabPilot needs you — a site approval, a risky action, a rule that asks, a tab adoption, or a handoff — it sends a system notification unless the side panel is open and Chrome is the focused app. Answer from the notification (Allow once / Deny, or I'm done for a handoff) without switching to Chrome, or click it to focus the right window and tab with the side panel open; if unanswered it reminds you once after 60 s and once more 15 s before the timeout, then clears. If nothing appears, allow notifications for Google Chrome in macOS System Settings → Notifications and check Focus modes.
 - **Blocklist.** Banking, payment, password-manager, and government-ID domains, plus your own patterns. Enterprise policy uses `managed_schema.json` (`blockedUrlPatterns`, `allowedAgents`), the same shape as a managed Chromium policy.
 - **High-risk confirmation.** By default, clicks whose accessible name matches pay, buy, place order, send, delete, transfer, publish, or submit payment need a user OK on sites that are not allowlisted.
 - **YOLO Mode.** Enable it from the side panel to auto-approve eligible site and high-risk prompts. The blocklist, managed agent restrictions, and kill switch still apply.

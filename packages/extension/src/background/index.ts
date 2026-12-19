@@ -67,6 +67,8 @@ export interface BackgroundRuntime {
   dispose(): void;
   applyKillSwitch(active: boolean, reason: KillSwitchReason): Promise<void>;
   toggleSidePanel(): Promise<void>;
+  /** Bring Chrome forward for a clicked approval notification. */
+  openApprovalFromNotification(notificationId: string): Promise<void>;
   getState(): Promise<BackgroundState>;
   /** Handle one side-panel runtime message; `undefined` when not ours. */
   handlePanelMessage(message: unknown, sender?: unknown): Promise<unknown> | undefined;
@@ -109,7 +111,21 @@ interface ChromeLike {
     open?(options: { windowId?: number; tabId?: number }): Promise<void>;
     setPanelBehavior?(options: { openPanelOnActionClick: boolean }): Promise<void>;
   };
-  windows?: { getLastFocused?(): Promise<{ id?: number }> };
+  notifications?: {
+    clear?(notificationId: string): Promise<unknown> | void;
+    onClicked?: { addListener(listener: (notificationId: string) => void): void };
+    onButtonClicked?: {
+      addListener(listener: (notificationId: string, buttonIndex: number) => void): void;
+    };
+  };
+  tabs?: {
+    get?(tabId: number): Promise<{ id?: number; windowId?: number }>;
+    update?(tabId: number, updateProperties: { active?: boolean }): Promise<unknown>;
+  };
+  windows?: {
+    getLastFocused?(): Promise<{ id?: number }>;
+    update?(windowId: number, updateProperties: { focused?: boolean }): Promise<unknown>;
+  };
   storage?: { local?: StorageAreaLike };
 }
 
@@ -508,6 +524,87 @@ export function createBackgroundRuntime(
     }
   };
 
+  // The one place TabPilot deliberately brings Chrome to the front: the user
+  // clicked the approval notification asking for it. Notification buttons
+  // answer in place and never reach this path. Every step is best effort.
+  const openApprovalFromNotification = async (notificationId: string): Promise<void> => {
+    const info = approvals.approvalForNotification(notificationId);
+    if (info === undefined) {
+      try {
+        await chromeLike.notifications?.clear?.(notificationId);
+      } catch (cause) {
+        logger(`cannot clear the approval notification: ${messageOf(cause)}`);
+      }
+      return;
+    }
+
+    const focusWindow = async (windowId: number): Promise<void> => {
+      const windows = chromeLike.windows;
+      if (windows === undefined || windows.update === undefined) {
+        return;
+      }
+      try {
+        await windows.update(windowId, { focused: true });
+      } catch (cause) {
+        logger(`cannot focus the approval window: ${messageOf(cause)}`);
+      }
+    };
+
+    const openSidePanel = async (openOptions: {
+      windowId?: number;
+      tabId?: number;
+    }): Promise<void> => {
+      const sidePanel = chromeLike.sidePanel;
+      if (sidePanel?.open === undefined) {
+        return;
+      }
+      try {
+        await sidePanel.open(openOptions);
+        approvals.setPanelOpen(true);
+      } catch (cause) {
+        // `sidePanel.open` can reject without a user gesture. The window and
+        // tab are already focused by then, so logging is all that is left.
+        logger(`cannot open the side panel: ${messageOf(cause)}`);
+      }
+    };
+
+    const tabId = info.tabId;
+    if (typeof tabId === 'number') {
+      const tabs = chromeLike.tabs;
+      let windowId: number | undefined;
+      if (tabs !== undefined && tabs.get !== undefined) {
+        try {
+          windowId = (await tabs.get(tabId))?.windowId;
+        } catch (cause) {
+          logger(`cannot read the approval tab: ${messageOf(cause)}`);
+        }
+      }
+      if (windowId !== undefined) {
+        await focusWindow(windowId);
+      }
+      if (tabs !== undefined && tabs.update !== undefined) {
+        try {
+          await tabs.update(tabId, { active: true });
+        } catch (cause) {
+          logger(`cannot activate the approval tab: ${messageOf(cause)}`);
+        }
+      }
+      await openSidePanel(windowId === undefined ? { tabId } : { windowId });
+      return;
+    }
+
+    let windowId: number | undefined;
+    try {
+      windowId = (await chromeLike.windows?.getLastFocused?.())?.id;
+    } catch (cause) {
+      logger(`cannot read the last-focused window: ${messageOf(cause)}`);
+    }
+    if (windowId !== undefined) {
+      await focusWindow(windowId);
+    }
+    await openSidePanel(windowId === undefined ? {} : { windowId });
+  };
+
   let started = false;
 
   return {
@@ -566,6 +663,8 @@ export function createBackgroundRuntime(
 
     toggleSidePanel,
 
+    openApprovalFromNotification,
+
     getState,
 
     handlePanelMessage,
@@ -596,6 +695,18 @@ export function registerBackground(
     }
     if (command === STOP_ALL_AGENTS_COMMAND) {
       void runtime.applyKillSwitch(true, 'hotkey');
+    }
+  });
+
+  api.notifications?.onClicked?.addListener((id) => {
+    if (id.startsWith('tabpilot-approval-')) {
+      void runtime.openApprovalFromNotification(id);
+    }
+  });
+
+  api.notifications?.onButtonClicked?.addListener((id, index) => {
+    if (id.startsWith('tabpilot-approval-')) {
+      void runtime.approvals.handleNotificationButton(id, index);
     }
   });
 

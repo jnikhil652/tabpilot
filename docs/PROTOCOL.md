@@ -205,7 +205,7 @@ While `kill_switch.active` is true the daemon rejects new `tool_call`s with `KIL
 
 ### 4.6 `approval_request`
 
-Daemon → host → extension, when a call needs a person. The extension shows the side panel and, if the panel is closed, a system notification. The tool call stays in flight.
+Daemon → host → extension, when a call needs a person. The extension shows the side panel and, unless the side panel is open and Chrome is the focused app, a system notification ("TabPilot needs your approval", or "Your agent needs you" for a handoff) with Allow once / Deny buttons — I'm done for a handoff; answering from a button does not bring Chrome forward. Clicking the notification body focuses the right Chrome window and tab and opens the side panel on it. If unanswered, it reminds once after 60 s ("Still waiting: …") and, on long waits, once more 15 s before the request times out. The notification is cleared once the request is answered, times out, or is cancelled. The tool call stays in flight.
 
 ```json
 {
@@ -273,8 +273,8 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 
 | Tool | Args | Result |
 |---|---|---|
-| `tabs_context` | `{}` | `{ tabs: [{ tabId, url, title, active, groupId }] }` |
-| `tabs_create` | `{ url? }` | `{ tabId, url, title }` — created inside the session group |
+| `tabs_context` | `{}` | `{ tabs: [{ tabId, url, title, active, groupId }] }` — `active` marks the session's current tab: the last one opened, adopted or named by `tabId`. Calls without a `tabId` go to it. With no current tab it falls back to Chrome's selected tab |
+| `tabs_create` | `{ url?, active? }` | `{ tabId, url, title }` — created inside the session group, in the background unless `active` is true, and made the session's current tab. If Chrome has no window, a new one opens without focus |
 | `tabs_close` | `{ tabId }` | `{ closed: true }` |
 | `tabs_adopt` | exactly one of `{ tabId }`, `{ active: true }`, `{ url, title? }` | One match: `{ tabId, url, title }` after `adopt_tab` approval. Several matches: `{ adopted: false, message, candidates: [{ tabId, title, url }] }` with `_meta.untrusted: true`, and the tab is not moved |
 | `navigate` | `{ url? , direction?: "back"\|"forward"\|"reload", wait?: "load"\|"networkidle", timeoutMs?, expectedOrigin? }` | `{ tabId, url, title }` — waits for `webNavigation.onCompleted`, then network idle when `wait` is `networkidle`. A saved flow can guard the current origin before navigating. |
@@ -282,7 +282,7 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `click` | `{ ref? , x? , y? , button?: "left"\|"right"\|"middle", clickCount? }` | `{ clicked: true }` — `ref` or `x`+`y` required. Scrolls the ref into view and uses its centre. CDP `Input.dispatchMouseEvent` |
 | `hover` | `{ ref? , x? , y? }` | `{ hovered: true }` |
 | `drag` | `{ fromRef? , toRef? , from?: { x, y }, to?: { x, y } }` | `{ dragged: true }` |
-| `type` | `{ text, ref? , submit? }` | `{ typed: true, verified, method: "insertText"\|"keyEvents"\|"execCommand", warning? }` — focuses a ref's editable target (the node itself, or the deepest contenteditable, text box, textarea, or input inside it, including an open shadow root), then `Input.insertText`. Only if the field did not change at all does it try per-key events, then `execCommand('insertText')`. Whitespace is ignored when checking. `warning` is set when `verified` is false. |
+| `type` | `{ text, ref? , submit? }` | `{ typed: true, verified, method: "insertText"\|"keyEvents"\|"execCommand", warning? }` — focuses a ref's editable target (the node itself, or the deepest contenteditable, text box, textarea, or input inside it, including an open shadow root), then `Input.insertText`. Before typing it checks that focus stays on the field for a moment; if the page pulls focus away (for example a dialog's focus trap), it types nothing and returns `INVALID_ARGS`. Only if the field did not change at all and still has focus does it try per-key events, then `execCommand('insertText')`; if focus moved while typing it stops with `verified: false` and a warning, so text never lands twice. Whitespace is ignored when checking. `warning` is set when `verified` is false. |
 | `key` | `{ key }` | `{ pressed: true }` — chord string such as `cmd+a`, CDP `Input.dispatchKeyEvent` |
 | `scroll` | `{ direction: "up"\|"down"\|"left"\|"right", amount? , ref? , x? , y? }` | `{ scrolled: true }` |
 | `read_page` | `{ ref? , interactiveOnly? , depth? , maxChars? }` | `{ tree, truncated, handle? }` — compact a11y tree, `ref_N` ids |
@@ -304,7 +304,7 @@ The daemon replies `{ "type": "shutdown_ack", "id": "sd1" }`, then closes the so
 | `list_browsers` | `{}` | `{ browsers: [{ browserId, browserAlias? , browser, profile, focused, extVersion, versionWarning? }] }` — `versionWarning` says which side to update when the extension and the CLI differ |
 | `select_browser` | `{ browserId? , browserAlias? }` (one required) | `{ browserId, browserAlias? }` |
 | `switch_browser` | `{ browserId? , browserAlias? , timeoutMs? }` (all optional; default timeout 60s, max 300s) | `{ browserId, browserAlias? , waitedMs? }` — pins immediately when the profile is already connected. Otherwise the daemon waits, emits a `browser_wait` event, and returns after the match connects. No id or alias waits for a profile that was not connected when the call started. |
-| `dialog` | `{ action: "read"\|"accept"\|"dismiss", promptText? }` | `{ open, type? , message? }` — CDP `Page.handleJavaScriptDialog`. When `click`, `type`, `key`, `form_input`, `eval_js` or `flow_step` opens a dialog, it returns at once with `dialog: { type, message }` and `nextStep`; other tools fail with `DIALOG_OPEN` |
+| `dialog` | `{ action: "read"\|"accept"\|"dismiss", promptText? }` | `{ open, type? , message? }` — CDP `Page.handleJavaScriptDialog`. When `click`, `type`, `key`, `form_input`, `eval_js` or `flow_step` opens a dialog, it returns at once with `dialog: { type, message }` and `nextStep`; other tools fail with `DIALOG_OPEN`. A `beforeunload` ("Leave site?") prompt in a TabPilot tab is accepted at once and never reported, except while a `handoff` is running on that tab |
 
 `tabs_adopt` selectors are mutually exclusive. `tabId` adopts that tab. `active: true` adopts the focused tab of the last-focused **normal** window on the selected browser profile (popup and devtools windows are skipped). `url` is a case-insensitive substring of the tab URL; `title`, when present, is a second case-insensitive substring and is only valid together with `url`. URL matching skips tabs already in any TabPilot group, plus `chrome://`, `chrome-extension://`, and Chrome Web Store pages (`chromewebstore.google.com`, `chrome.google.com/webstore`). No remaining match is `INVALID_ARGS` with a hint to pass `tabId` or `active: true`. More than one match does not adopt and does not ask for approval; the agent calls `tabs_adopt` again with one `tabId`. Titles and URLs in `candidates` are page data. A single match still waits for the side-panel adopt approval.
 

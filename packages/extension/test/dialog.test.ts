@@ -16,6 +16,7 @@ async function setup(idleTimeoutMs = 0) {
     for (const listener of listeners) listener({ tabId: 1 }, method, params);
   };
   let answer: (() => void) | undefined;
+  const handled: Array<Record<string, unknown>> = [];
   const detach = vi.fn(async () => undefined);
   const chromeApi = {
     tabs: {
@@ -33,11 +34,16 @@ async function setup(idleTimeoutMs = 0) {
       onEvent: { addListener: (listener: Listener) => void listeners.push(listener) },
       async sendCommand(_target: unknown, method: string, params?: Record<string, unknown>) {
         if (method === 'Page.handleJavaScriptDialog') {
+          handled.push(params ?? {});
           answer?.();
           return {};
         }
         if (method === 'Runtime.evaluate' && String(params?.['expression']).includes('confirm')) {
           emit('Page.javascriptDialogOpening', { type: 'confirm', message: 'Delete Bram?' });
+          await new Promise<void>((resolve) => (answer = resolve));
+        }
+        if (method === 'Runtime.evaluate' && String(params?.['expression']).includes('leave')) {
+          emit('Page.javascriptDialogOpening', { type: 'beforeunload', message: '' });
           await new Promise<void>((resolve) => (answer = resolve));
         }
         return { result: { type: 'string', value: 'ok' } };
@@ -60,7 +66,7 @@ async function setup(idleTimeoutMs = 0) {
       args,
       ...(replay ? { replay } : {}),
     });
-  return { call, cdp, tabGroups, approvals, detach };
+  return { call, cdp, tabGroups, approvals, detach, handled, emit };
 }
 
 describe('a page dialog', () => {
@@ -86,6 +92,26 @@ describe('a page dialog', () => {
     const after = await page.call('eval_js', { ...tabArg, expression: '1' });
     expect(after.result).not.toHaveProperty('dialog');
     expect(after.ok).toBe(true);
+  });
+
+  it('accepts a "Leave site?" prompt on its own', async () => {
+    page = await setup();
+    const left = await page.call('eval_js', { tabId: 1, expression: 'leave()' });
+    expect(left.ok).toBe(true);
+    expect(left.result).not.toHaveProperty('dialog');
+    expect(page.handled).toEqual([{ accept: true }]);
+    expect((await page.call('eval_js', { tabId: 1, expression: '1' })).ok).toBe(true);
+  });
+
+  it('leaves a "Leave site?" prompt to the user during a handoff', async () => {
+    page = await setup();
+    const handoff = page.call('handoff', { tabId: 1, message: 'Log in, please' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    page.emit('Page.javascriptDialogOpening', { type: 'beforeunload', message: '' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // Nothing answered it: the user decides while they work in the tab.
+    expect(page.handled).toEqual([]);
+    void handoff.catch(() => undefined);
   });
 
   it('keeps the debugger attached until it is answered', async () => {

@@ -35,6 +35,9 @@ export const READ_ONLY_STORAGE_KEY = 'tabpilot.readOnly';
 export const REPLAY_STORAGE_KEY = 'tabpilot.replayShots';
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 
+/** Notification id prefix; the approval id follows it. */
+const APPROVAL_NOTIFICATION_PREFIX = 'tabpilot-approval-';
+
 export type ApprovalDecision = 'allow_once' | 'allow_agent' | 'always' | 'block' | 'deny';
 export type StoredApprovalDecision = 'always' | 'allow_agent' | 'block';
 export type ApprovalKind = 'site' | 'high_risk' | 'adopt' | 'rule' | 'handoff';
@@ -98,6 +101,7 @@ interface RuntimeLike {
 
 interface NotificationsLike {
   create?(id: string, options: Record<string, unknown>): Promise<string> | void;
+  clear?(id: string): Promise<unknown> | void;
 }
 
 interface ChromeLike {
@@ -107,6 +111,7 @@ interface ChromeLike {
   } };
   runtime?: RuntimeLike;
   notifications?: NotificationsLike;
+  windows?: { getLastFocused?(): Promise<{ focused?: boolean } | undefined> };
   action?: {
     setBadgeText?: (details: { text: string }) => unknown;
     setBadgeBackgroundColor?: (details: { color: string }) => unknown;
@@ -118,6 +123,7 @@ interface PendingEntry {
   resolve: (decision: ApprovalDecision) => void;
   reject: (error: ToolError) => void;
   timer?: ReturnType<typeof setTimeout>;
+  reminderTimers: Array<ReturnType<typeof setTimeout>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -724,9 +730,8 @@ export class ApprovalManager {
     }
     this.#pending.delete(id);
     this.#syncBadge();
-    if (entry.timer !== undefined) {
-      clearTimeout(entry.timer);
-    }
+    this.#clearEntryTimers(entry);
+    this.#clearNotification(id);
 
     const oneTime = entry.info.kind === 'rule' || entry.info.kind === 'handoff';
     if (!oneTime && (decision === 'allow_agent' || decision === 'always' || decision === 'block')) {
@@ -739,6 +744,30 @@ export class ApprovalManager {
     return true;
   }
 
+  /** Pending approval behind a notification id (`tabpilot-approval-<id>`), if any. */
+  approvalForNotification(notificationId: string): PendingApprovalInfo | undefined {
+    if (!notificationId.startsWith(APPROVAL_NOTIFICATION_PREFIX)) {
+      return undefined;
+    }
+    const entry = this.#pending.get(notificationId.slice(APPROVAL_NOTIFICATION_PREFIX.length));
+    return entry === undefined ? undefined : { ...entry.info };
+  }
+
+  /** Settle an approval from a notification button. False when nothing matched. */
+  async handleNotificationButton(notificationId: string, buttonIndex: number): Promise<boolean> {
+    const info = this.approvalForNotification(notificationId);
+    if (info === undefined) {
+      return false;
+    }
+    if (info.kind === 'handoff') {
+      return buttonIndex === 0 ? this.resolveApproval(info.id, 'allow_once') : false;
+    }
+    if (buttonIndex === 0) {
+      return this.resolveApproval(info.id, 'allow_once');
+    }
+    return buttonIndex === 1 ? this.resolveApproval(info.id, 'deny') : false;
+  }
+
   /** Reject every pending approval, e.g. on the kill switch. */
   cancelAll(
     code: TabPilotErrorCode = TabPilotErrorCode.APPROVAL_TIMEOUT,
@@ -747,9 +776,8 @@ export class ApprovalManager {
     for (const [id, entry] of this.#pending) {
       this.#pending.delete(id);
       this.#syncBadge();
-      if (entry.timer !== undefined) {
-        clearTimeout(entry.timer);
-      }
+      this.#clearEntryTimers(entry);
+      this.#clearNotification(id);
       entry.reject(new ToolError(code, message, NEXT_STEPS.approval, { origin: entry.info.origin }));
       this.#notifyPanel({ type: 'approval_resolved', id, decision: 'deny', approval: entry.info });
     }
@@ -872,10 +900,12 @@ export class ApprovalManager {
     };
 
     return new Promise<ApprovalDecision>((resolve, reject) => {
-      const entry: PendingEntry = { info, resolve, reject };
+      const entry: PendingEntry = { info, resolve, reject, reminderTimers: [] };
       if (timeoutMs > 0) {
         const timer = setTimeout(() => {
           this.#pending.delete(info.id);
+          this.#clearEntryTimers(entry);
+          this.#clearNotification(info.id);
           this.#syncBadge();
           reject(
             new ToolError(
@@ -898,13 +928,20 @@ export class ApprovalManager {
         entry.timer = timer;
       }
 
+      // Nudge again if nobody answers: once at 60 s, plus once 15 s before the
+      // timeout on long waits. No-timeout approvals only get the 60 s one.
+      if (timeoutMs <= 0 || timeoutMs > 60_000) {
+        entry.reminderTimers.push(this.#scheduleReminder(info, 60_000));
+      }
+      if (timeoutMs > 90_000) {
+        entry.reminderTimers.push(this.#scheduleReminder(info, timeoutMs - 15_000));
+      }
+
       this.#pending.set(info.id, entry);
       options.onOpen?.(info.id);
       this.#syncBadge();
       this.#notifyPanel({ type: 'approval_pending', approval: info });
-      if (!this.#panelOpen) {
-        this.#showNotification(info);
-      }
+      this.#notifyIfNeeded(info);
     });
   }
 
@@ -939,20 +976,86 @@ export class ApprovalManager {
     }
   }
 
-  #showNotification(info: PendingApprovalInfo): void {
+  #clearEntryTimers(entry: PendingEntry): void {
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+    }
+    for (const timer of entry.reminderTimers) {
+      clearTimeout(timer);
+    }
+  }
+
+  #scheduleReminder(info: PendingApprovalInfo, delayMs: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      this.#notifyIfNeeded(info, true);
+    }, delayMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    return timer;
+  }
+
+  /**
+   * Whether to pop a notification: always, unless the side panel is open in a
+   * Chrome window that actually has focus. An unreadable focus state counts as
+   * unfocused, so the user still gets told.
+   */
+  async #shouldNotify(): Promise<boolean> {
+    if (!this.#panelOpen) {
+      return true;
+    }
+    let focused = false;
+    try {
+      focused = (await this.#chrome.windows?.getLastFocused?.())?.focused === true;
+    } catch {
+      focused = false;
+    }
+    return !focused;
+  }
+
+  /** Fire-and-forget: the focus check must never delay or break the approval. */
+  #notifyIfNeeded(info: PendingApprovalInfo, reminder = false): void {
+    void this.#shouldNotify()
+      .then((shouldNotify) => {
+        if (shouldNotify && this.#pending.has(info.id)) {
+          this.#showNotification(info, reminder);
+        }
+      })
+      .catch(() => {
+        // Notifications are best effort.
+      });
+  }
+
+  #clearNotification(id: string): void {
+    try {
+      const cleared = this.#chrome.notifications?.clear?.(`${APPROVAL_NOTIFICATION_PREFIX}${id}`);
+      if (cleared instanceof Promise) {
+        cleared.catch(() => {
+          // Notifications are best effort.
+        });
+      }
+    } catch {
+      // Notifications are best effort.
+    }
+  }
+
+  #showNotification(info: PendingApprovalInfo, reminder = false): void {
     const notifications = this.#chrome.notifications;
     if (notifications?.create === undefined) {
       return;
     }
     try {
-      const created = notifications.create(`tabpilot-approval-${info.id}`, {
+      const baseTitle =
+        info.kind === 'handoff' ? 'Your agent needs you' : 'TabPilot needs your approval';
+      const created = notifications.create(`${APPROVAL_NOTIFICATION_PREFIX}${info.id}`, {
         type: 'basic',
         iconUrl: 'icons/icon-128.png',
-        title:
-          info.kind === 'handoff' ? 'Your agent needs you' : 'TabPilot needs your approval',
+        title: reminder ? `Still waiting: ${baseTitle}` : baseTitle,
         message: info.description,
         priority: 2,
         requireInteraction: true,
+        buttons:
+          info.kind === 'handoff'
+            ? [{ title: "I'm done" }]
+            : [{ title: 'Allow once' }, { title: 'Deny' }],
       });
       if (created instanceof Promise) {
         created.catch(() => {

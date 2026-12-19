@@ -230,7 +230,7 @@ interface WindowLike {
 }
 
 interface WindowsApi {
-  create?(props: { url?: string }): Promise<{ tabs?: TabLike[] } | undefined>;
+  create?(props: { url?: string; focused?: boolean }): Promise<{ tabs?: TabLike[] } | undefined>;
   getLastFocused?(query?: {
     populate?: boolean;
     windowTypes?: readonly string[];
@@ -299,6 +299,11 @@ interface SessionState {
   color: TabGroupColor;
   groupId?: number;
   tabs: Set<number>;
+  /**
+   * The tab calls without a tab id go to: the last one opened, adopted or
+   * named. Tabs open in the background, so Chrome's selected tab can't say.
+   */
+  currentTabId?: number;
   pinned: boolean;
   collapsed: boolean;
   createdAt: number;
@@ -397,13 +402,20 @@ export class TabGroupManager {
 
     // Keep the optimistic set honest: tabs the user moved out are gone.
     session.tabs = seen;
+    if (session.currentTabId !== undefined && !seen.has(session.currentTabId)) {
+      delete session.currentTabId;
+    }
+    const current = session.currentTabId;
+    if (current !== undefined) {
+      for (const tab of result) tab.active = tab.tabId === current;
+    }
     return { tabs: result };
   }
 
   async tabsCreate(
     sessionId: string,
     url?: string,
-    active = true,
+    active = false,
     meta: SessionMeta = {},
   ): Promise<{ tabId: number; url: string; title: string }> {
     const session = this.#session(sessionId, meta);
@@ -428,7 +440,11 @@ export class TabGroupManager {
       // Chrome can run with every window closed. Open one, then use its tab.
       const open = this.#chrome.windows?.create;
       if (open === undefined || !/no current window/i.test(String(cause))) throw cause;
-      const opened = await open.call(this.#chrome.windows, props.url === undefined ? {} : { url: props.url });
+      // Unfocused, so Chrome does not jump in front of the user's work.
+      const opened = await open.call(this.#chrome.windows, {
+        ...(props.url === undefined ? {} : { url: props.url }),
+        focused: active,
+      });
       const first = opened?.tabs?.[0];
       if (first === undefined) throw cause;
       tab = first;
@@ -438,6 +454,7 @@ export class TabGroupManager {
     await this.#placeInGroup(session, tabId);
 
     session.tabs.add(tabId);
+    session.currentTabId = tabId;
     session.collapsed = false;
     return {
       tabId,
@@ -475,8 +492,16 @@ export class TabGroupManager {
       throw this.#unavailable('chrome.tabs.remove');
     }
     await tabsApi.remove(tabId);
-    this.#sessions.get(sessionId)?.tabs.delete(tabId);
+    const session = this.#sessions.get(sessionId);
+    session?.tabs.delete(tabId);
+    if (session?.currentTabId === tabId) delete session.currentTabId;
     return { closed: true };
+  }
+
+  /** Send later calls without a tab id to this tab, if the session owns it. */
+  setCurrentTab(sessionId: string, tabId: number): void {
+    const session = this.#sessions.get(sessionId);
+    if (session?.tabs.has(tabId) === true) session.currentTabId = tabId;
   }
 
   async tabsAdopt(
@@ -500,6 +525,7 @@ export class TabGroupManager {
     await this.#placeInGroup(session, tabId);
 
     session.tabs.add(tabId);
+    session.currentTabId = tabId;
     session.collapsed = false;
     this.#cancelCleanup(session);
     for (const other of this.#sessions.values()) {

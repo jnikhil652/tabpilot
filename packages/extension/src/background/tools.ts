@@ -68,6 +68,8 @@ export const DEFAULT_NAVIGATION_TIMEOUT_MS = 20_000;
 /** How long `file_upload` waits for `Page.fileChooserOpened` after clicking. */
 export const FILE_CHOOSER_TIMEOUT_MS = 1_500;
 const NETWORK_IDLE_QUIET_MS = 500;
+/** How long `type` waits to see whether a page takes focus back from its field. */
+const TYPE_FOCUS_SETTLE_MS = 60;
 const WAIT_POLL_MS = 200;
 /** How long a flow step waits for its target while the previous step's page loads. */
 const FLOW_TARGET_WAIT_MS = 5_000;
@@ -534,6 +536,26 @@ export class ToolDispatcher {
     this.#logger =
       options.logger ?? ((message: string): void => void console.warn(`[tabpilot] ${message}`));
     this.#fileChooserTimeoutMs = options.fileChooserTimeoutMs ?? FILE_CHOOSER_TIMEOUT_MS;
+    this.#cdp.onDialog((tabId, dialog) => {
+      if (this.#leavesOnItsOwn(tabId, dialog)) void this.#acceptLeave(tabId);
+    });
+  }
+
+  /**
+   * "Leave site?" prompts in TabPilot tabs come from the agent's own
+   * navigate, back or close, so they are accepted at once. Not during a
+   * handoff: then the user is working in the tab and decides.
+   */
+  #leavesOnItsOwn(tabId: number, dialog: DialogInfo): boolean {
+    return dialog.type === 'beforeunload' && !this.#handoffTabs.has(tabId) && !this.#killSwitch;
+  }
+
+  async #acceptLeave(tabId: number): Promise<void> {
+    try {
+      await this.#cdp.handleDialog(tabId, true);
+    } catch (cause) {
+      this.#logger(`could not accept the leave-site prompt on tab ${tabId}: ${messageOf(cause)}`);
+    }
   }
 
   get killSwitchActive(): boolean {
@@ -647,7 +669,7 @@ export class ToolDispatcher {
     let stop = (): void => undefined;
     const opened = new Promise<DialogInfo>((resolve) => {
       stop = this.#cdp.onDialog((id, dialog) => {
-        if (id === tabId) resolve(dialog);
+        if (id === tabId && !this.#leavesOnItsOwn(id, dialog)) resolve(dialog);
       });
     });
     const work = this.#perform(tool, args, context, tabId);
@@ -763,7 +785,7 @@ export class ToolDispatcher {
 
       case 'tabs_create': {
         const url = asString(args['url']);
-        const created = await this.#tabGroups.tabsCreate(context.sessionId, url, true, {
+        const created = await this.#tabGroups.tabsCreate(context.sessionId, url, args['active'] === true, {
           agentName: context.agentName,
         });
         return { result: created, untrusted: false };
@@ -1466,6 +1488,15 @@ export class ToolDispatcher {
             'Click the composer so the caret is inside it, or pass a ref on the contenteditable itself, then retry',
           );
         }
+        // An open dialog can pull focus back a moment later, and the text would
+        // then land in its field instead. Type nothing unless focus stays.
+        if (!(await this.#focusHolds(tabId, marker))) {
+          throw new ToolError(
+            TabPilotErrorCode.INVALID_ARGS,
+            'another element keeps taking focus from this field (for example an open dialog), so nothing was typed',
+            'Call find again and use the field inside the open dialog, then retry',
+          );
+        }
       }
 
       const canVerify = marker !== undefined && prepared['editable'] === true;
@@ -1475,25 +1506,40 @@ export class ToolDispatcher {
 
       let verified = false;
       let changed = false;
+      let focusLost = false;
       if (canVerify) {
-        // Type again only into an untouched field, or the text would appear twice.
-        let after = await this.#typedText(tabId, marker, before, text);
+        // Type again only into an untouched field that still has focus. If
+        // focus moved, the text most likely went into whatever took it, and
+        // typing again would put it there twice.
+        let state = await this.#typedText(tabId, marker, before, text);
+        let after = state.text;
         verified = textLanded(before, after, text);
-        if (!verified && after === before) {
-          method = 'keyEvents';
-          await this.#content(tabId, 'focus_type_target', { marker });
-          await this.#typeCharacters(tabId, text);
-          after = await this.#typedText(tabId, marker, before, text);
-          verified = textLanded(before, after, text);
+        focusLost = !verified && after === before && !state.focused;
+        if (!verified && after === before && !focusLost) {
+          const refocused = await this.#content(tabId, 'focus_type_target', { marker });
+          if (refocused['focused'] === true) {
+            method = 'keyEvents';
+            await this.#typeCharacters(tabId, text);
+            state = await this.#typedText(tabId, marker, before, text);
+            after = state.text;
+            verified = textLanded(before, after, text);
+            focusLost = !verified && after === before && !state.focused;
+          } else {
+            focusLost = true;
+          }
         }
         changed = after !== before;
-        if (!verified && !changed) {
-          method = 'execCommand';
-          await this.#content(tabId, 'focus_type_target', { marker });
-          const execed = await this.#content(tabId, 'exec_type', { marker, text });
-          after = asString(execed['text']) ?? '';
-          changed = after !== before;
-          verified = textLanded(before, after, text);
+        if (!verified && !changed && !focusLost) {
+          const refocused = await this.#content(tabId, 'focus_type_target', { marker });
+          if (refocused['focused'] === true) {
+            method = 'execCommand';
+            const execed = await this.#content(tabId, 'exec_type', { marker, text });
+            after = asString(execed['text']) ?? '';
+            changed = after !== before;
+            verified = textLanded(before, after, text);
+          } else {
+            focusLost = true;
+          }
         }
       }
 
@@ -1516,7 +1562,9 @@ export class ToolDispatcher {
         method,
       };
       if (result['verified'] !== true) {
-        result['warning'] = changed
+        result['warning'] = focusLost
+          ? 'Focus moved to another element while typing, so the text may be in a different field. Read the page before typing again, or it may appear twice.'
+          : changed
           ? 'The field changed but does not match the typed text. Read it before typing again, or the text may appear twice.'
           : canVerify
           ? 'The field does not contain the typed text. Focus the composer and retry.'
@@ -1581,21 +1629,42 @@ export class ToolDispatcher {
     return afterClick['focused'] === true;
   }
 
-  /** The field's text once `text` shows up, or after a short wait. */
-  async #typedText(tabId: number, marker: string, before: string, text: string): Promise<string> {
-    let after = await this.#readTypeText(tabId, marker);
-    for (let i = 0; i < 6 && !textLanded(before, after, text); i += 1) {
+  /** The field's text and focus once `text` shows up, or after a short wait. */
+  async #typedText(
+    tabId: number,
+    marker: string,
+    before: string,
+    text: string,
+  ): Promise<{ text: string; focused: boolean }> {
+    let state = await this.#readTypeState(tabId, marker);
+    for (let i = 0; i < 6 && !textLanded(before, state.text, text); i += 1) {
       // oxlint-disable-next-line no-await-in-loop
       await new Promise((resolve) => setTimeout(resolve, 50));
       // oxlint-disable-next-line no-await-in-loop
-      after = await this.#readTypeText(tabId, marker);
+      state = await this.#readTypeState(tabId, marker);
     }
-    return after;
+    return state;
   }
 
-  async #readTypeText(tabId: number, marker: string): Promise<string> {
+  async #readTypeState(tabId: number, marker: string): Promise<{ text: string; focused: boolean }> {
     const response = await this.#content(tabId, 'read_type_target', { marker });
-    return asString(response['text']) ?? '';
+    return { text: asString(response['text']) ?? '', focused: response['focused'] === true };
+  }
+
+  /**
+   * Whether the field still has focus a moment after it got it. Pages with a
+   * focus trap move it back on the next tick. Refocus once before giving up.
+   */
+  async #focusHolds(tabId: number, marker: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      // oxlint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, TYPE_FOCUS_SETTLE_MS));
+      // oxlint-disable-next-line no-await-in-loop
+      if ((await this.#readTypeState(tabId, marker)).focused) return true;
+      // oxlint-disable-next-line no-await-in-loop
+      await this.#content(tabId, 'focus_type_target', { marker });
+    }
+    return false;
   }
 
   async #typeCharacters(tabId: number, text: string): Promise<void> {
@@ -2746,6 +2815,7 @@ export class ToolDispatcher {
     const requested = asNumber(args['tabId']);
     if (requested !== undefined) {
       await this.#tabGroups.assertTabInSession(context.sessionId, requested);
+      this.#tabGroups.setCurrentTab(context.sessionId, requested);
       return requested;
     }
 

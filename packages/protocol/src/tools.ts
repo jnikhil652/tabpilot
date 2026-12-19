@@ -122,6 +122,8 @@ export const TabsContextOutputSchema = z.object({
 
 export const TabsCreateInputSchema = z.object({
   url: z.string().optional(),
+  /** Bring the tab to the front. By default it opens in the background. */
+  active: z.boolean().optional(),
 });
 export const TabsCreateOutputSchema = z.object({
   /** On `navigate`: saved notes exist for this site. */
@@ -753,7 +755,7 @@ export const TOOL_OUTPUT_SCHEMAS: Record<ToolName, z.ZodTypeAny> = {
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   tabs_context: 'List the tabs in the current session (id, url, title, active).',
-  tabs_create: 'Open a tab inside the session tab group.',
+  tabs_create: 'Open a tab inside the session tab group, in the background unless active is true. Later calls without a tabId go to it.',
   tabs_close: 'Close a tab that belongs to the session.',
   tabs_adopt:
     'Move an existing tab into the session group after adopt approval. Pass exactly one of tabId, active: true, or a url substring (optional title).',

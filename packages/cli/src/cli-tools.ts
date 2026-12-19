@@ -57,7 +57,7 @@ const TOOL_ARG_SPECS: Record<ToolName, ToolArgSpec> = {
   tabs_context: { positionals: [], flags: {} },
   tabs_create: {
     positionals: ['url'],
-    flags: { url: flag('url', 'string') },
+    flags: { url: flag('url', 'string'), active: flag('active', 'boolean') },
   },
   tabs_close: { positionals: ['tabId'], flags: { ...tabId } },
   tabs_adopt: {
