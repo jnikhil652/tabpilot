@@ -163,6 +163,8 @@ export interface ToolDispatcherOptions {
   logger?: (message: string) => void;
   /** Wait for `Page.fileChooserOpened` during `file_upload`. */
   fileChooserTimeoutMs?: number;
+  /** macOS editing shortcuts need explicit commands. Detected from the user agent when omitted. */
+  isMac?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +546,58 @@ export function parseKeyChord(chord: string): KeyStroke {
   return { key: keyPart, code: keyPart, keyCode: 0, modifiers };
 }
 
+/**
+ * On macOS Chrome runs editing shortcuts (Cmd+A, Cmd+Z, Option+Backspace…)
+ * through the native menu, not the page, so a synthetic CDP key event does
+ * nothing unless it names the editing command. Other platforms handle these
+ * shortcuts in the page and need no command.
+ */
+const MAC_EDITING_COMMANDS: Record<string, string> = {
+  'meta+a': 'selectAll',
+  'meta+c': 'copy',
+  'meta+x': 'cut',
+  'meta+v': 'paste',
+  'meta+z': 'undo',
+  'meta+shift+z': 'redo',
+  'meta+Backspace': 'deleteToBeginningOfLine',
+  'meta+Delete': 'deleteToEndOfLine',
+  'meta+ArrowLeft': 'moveToBeginningOfLine',
+  'meta+shift+ArrowLeft': 'moveToBeginningOfLineAndModifySelection',
+  'meta+ArrowRight': 'moveToEndOfLine',
+  'meta+shift+ArrowRight': 'moveToEndOfLineAndModifySelection',
+  'meta+ArrowUp': 'moveToBeginningOfDocument',
+  'meta+shift+ArrowUp': 'moveToBeginningOfDocumentAndModifySelection',
+  'meta+ArrowDown': 'moveToEndOfDocument',
+  'meta+shift+ArrowDown': 'moveToEndOfDocumentAndModifySelection',
+  'alt+Backspace': 'deleteWordBackward',
+  'alt+Delete': 'deleteWordForward',
+  'alt+ArrowLeft': 'moveWordLeft',
+  'alt+shift+ArrowLeft': 'moveWordLeftAndModifySelection',
+  'alt+ArrowRight': 'moveWordRight',
+  'alt+shift+ArrowRight': 'moveWordRightAndModifySelection',
+};
+
+/** The macOS editing command for a key stroke, if it is an editing shortcut. */
+export function macEditingCommand(stroke: KeyStroke): string | undefined {
+  const parts: string[] = [];
+  if ((stroke.modifiers & KEY_MODIFIERS.ctrl) !== 0) {
+    return undefined;
+  }
+  if ((stroke.modifiers & KEY_MODIFIERS.meta) !== 0) parts.push('meta');
+  if ((stroke.modifiers & KEY_MODIFIERS.alt) !== 0) parts.push('alt');
+  if ((stroke.modifiers & KEY_MODIFIERS.shift) !== 0) parts.push('shift');
+  if (parts.length === 0 || (parts.length === 1 && parts[0] === 'shift')) {
+    return undefined;
+  }
+  const key = stroke.key.length === 1 ? stroke.key.toLowerCase() : stroke.key;
+  return MAC_EDITING_COMMANDS[[...parts, key].join('+')];
+}
+
+function detectMac(): boolean {
+  const nav = (globalThis as { navigator?: { userAgent?: string } }).navigator;
+  return /Mac OS X|Macintosh/.test(nav?.userAgent ?? '');
+}
+
 function specialKey(name: string): Omit<KeyStroke, 'modifiers'> | undefined {
   const map: Record<string, { key: string; code: string; keyCode: number }> = {
     enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
@@ -598,6 +652,7 @@ export class ToolDispatcher {
   readonly #now: () => number;
   readonly #logger: (message: string) => void;
   readonly #fileChooserTimeoutMs: number;
+  readonly #isMac: boolean;
   readonly #recording = new Set<number>();
   readonly #gifLog = new GifActionLog();
   /** Last page each session read in a tab. Lost with the service worker: then a full read follows. */
@@ -620,6 +675,7 @@ export class ToolDispatcher {
     this.#logger =
       options.logger ?? ((message: string): void => void console.warn(`[tabpilot] ${message}`));
     this.#fileChooserTimeoutMs = options.fileChooserTimeoutMs ?? FILE_CHOOSER_TIMEOUT_MS;
+    this.#isMac = options.isMac ?? detectMac();
     this.#cdp.onDialog((tabId, dialog) => {
       if (this.#leavesOnItsOwn(tabId, dialog)) void this.#acceptLeave(tabId);
     });
@@ -1813,6 +1869,10 @@ export class ToolDispatcher {
     if (stroke.text !== undefined) {
       down['text'] = stroke.text;
       down['unmodifiedText'] = stroke.text;
+    }
+    const command = this.#isMac ? macEditingCommand(stroke) : undefined;
+    if (command !== undefined) {
+      down['commands'] = [command];
     }
     await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', down);
     await this.#cdp.sendCommand(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
