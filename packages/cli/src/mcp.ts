@@ -151,10 +151,11 @@ function wrapPageContent(tool: ToolName, result: unknown): unknown {
  * they could not see that `click` takes a ref. Hand it the plain object; the
  * daemon still runs the full checks. `flow_step` belongs to saved flows only.
  */
-export function mcpInputSchema(tool: ToolName): z.AnyZodObject | undefined {
-  let schema: z.ZodTypeAny = TOOL_INPUT_SCHEMAS[tool];
-  while (schema instanceof z.ZodEffects) schema = schema.innerType() as z.ZodTypeAny;
-  return schema instanceof z.ZodObject ? schema : undefined;
+export function mcpInputSchema(tool: ToolName): z.ZodObject | undefined {
+  const schema = TOOL_INPUT_SCHEMAS[tool];
+  if (!(schema instanceof z.ZodObject)) return undefined;
+  // zod 4 keeps refinements on the object itself; rebuild it from its definition without them.
+  return new z.ZodObject({ ...schema.def, checks: [] });
 }
 
 function textResult(text: string, untrusted: boolean): FormattedMcpResult {

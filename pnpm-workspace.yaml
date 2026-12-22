@@ -2,3 +2,8 @@ packages:
   - packages/*
 allowBuilds:
   esbuild: true
+# Security floors for transitive dependencies (2026-12-22).
+minimumReleaseAgeExclude:
+  - hono@4.13.28
+overrides:
+  'hono@>=4.0.0 <4.13.28': ^4.13.28
