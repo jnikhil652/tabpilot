@@ -26,7 +26,7 @@ Chromium browsers only (Chrome, Brave, Edge, Arc, Dia, Comet, Chromium, and the 
                                 └──────┬──────┘    │        └── side panel (activity, approvals)    │
                        unix socket     │           └───────────────▲────────────────────────────────┘
                  ~/.tabpilot/run.sock  └──── tabpilot host ◀───────┘  Chrome native messaging (stdio,
-                                         (spawned by Chrome)           allowed_origins = our ext id)
+                                         (spawned by Chrome)           allowed_origins = our ext ids)
 ```
 
 | Process | Role |
@@ -37,7 +37,7 @@ Chromium browsers only (Chrome, Brave, Edge, Arc, Dia, Comet, Chromium, and the 
 | `tabpilot` CLI | Primary interface. The same tools as shell subcommands with JSON output. Agents reach it through `~/.agents/skills/tabpilot/SKILL.md`. |
 | `tabpilot mcp` | Optional stdio MCP server. One process per agent session, with its own tab group. Registered only by `tabpilot install --mcp`. |
 
-The daemon socket is `~/.tabpilot/run.sock` with mode `0600`. The native host manifest sets `allowed_origins` to this extension's id, so other local pages cannot impersonate it. There is no TCP or HTTP listener.
+The daemon socket is `~/.tabpilot/run.sock` with mode `0600`. The native host manifest sets `allowed_origins` to the Web Store extension and any unpacked id you add, so other local pages cannot impersonate it. There is no TCP or HTTP listener.
 
 Host, daemon, MCP, and CLI are one TypeScript program. `bun build --compile` produces a single `tabpilot` binary. The subcommand picks the role.
 
@@ -47,22 +47,16 @@ Wire format: [`docs/PROTOCOL.md`](docs/PROTOCOL.md). Design: [`docs/PLAN.md`](do
 
 ### Install on macOS or Linux
 
+1. Add [TabPilot from the Chrome Web Store](https://chromewebstore.google.com/detail/tabpilot/clihpjgdelefjabkhiknedanoimjjoda). It also works in Brave, Edge, Arc and other Chromium browsers.
+2. Install the command-line program and connect it:
+
 ```bash
 brew install jnikhil652/tap/tabpilot
-```
-
-Then add the extension:
-
-1. Download `tabpilot-extension-<version>.zip` from the [latest release](https://github.com/jnikhil652/tabpilot/releases/latest) and unzip it somewhere permanent.
-2. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select the unzipped `dist` folder.
-3. Copy the extension's id from that page and connect it:
-
-```bash
-tabpilot install --extension-id <id>
+tabpilot install
 tabpilot doctor
 ```
 
-Later `tabpilot install` runs keep the id. After `brew upgrade tabpilot`, run `tabpilot install` again. `tabpilot doctor` tells you when the installed copy, the daemon or the extension in any browser profile is a different version.
+After `brew upgrade tabpilot`, run `tabpilot install` again. The Web Store updates the extension by itself. `tabpilot doctor` tells you when the installed copy, the daemon or the extension in any browser profile needs an update.
 
 Every release also has standalone binaries for macOS, Linux and Windows, plus `SHA256SUMS`. They need no Node.js. Windows native messaging is not set up automatically yet.
 
@@ -74,7 +68,7 @@ Requirements: Node.js 22 or newer, pnpm 12 (see `packageManager` in `package.jso
 pnpm install && pnpm build
 ```
 
-Load `packages/extension/dist` as an unpacked extension, then use its id:
+Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and select `packages/extension/dist`. An unpacked copy has its own id, so copy it from that page and pass it once:
 
 ```bash
 node packages/cli/dist/index.js install --extension-id <id>

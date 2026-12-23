@@ -100,7 +100,7 @@ Install options:
   --mcp              also register tabpilot in each agent's MCP config
   --dry-run          print the diff and write nothing
   --yes, -y          skip the confirmation prompt
-  --extension-id <id>  Chrome extension id for allowed_origins
+  --extension-id <id>  Also allow an unpacked copy of the extension
   --home <dir>       home directory to install into
 
 Other:
