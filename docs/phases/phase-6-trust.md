@@ -35,8 +35,9 @@ opened. Use a `block` rule for those.
 
 - **`block`** refuses to open, read or change the site.
 - **`read-only`** refuses changes.
-- **`ask`** asks in the side panel every time, even in YOLO mode. The answer is
-  never remembered.
+- **`ask`** asks in the side panel every time, except in YOLO mode, which never
+  asks. The answer is never remembered. Use `block` or `read-only` for limits that
+  must hold in YOLO mode.
 - **`buttons`** limits a rule to buttons and links whose name contains one of these
   words. Clicks by position, key presses, submitting with Enter, and scripts could
   press any button, so the rule covers them too.

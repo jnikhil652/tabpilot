@@ -177,7 +177,7 @@ CLI subcommands are the primary tool names. MCP uses the same names when it is e
 | `tabs_context` | This session's tabs: id, url, title, active (`active` marks the session's current tab, the one calls without a tab id go to). |
 | `tabs_create` | Open a tab inside the session's colour-coded group. It opens in the background so it never takes over the tab you are looking at; pass `--active` to bring it to the front. |
 | `tabs_close` | Close a tab that belongs to the session. |
-| `tabs_adopt` | Move an already-open tab into the session group. Pass a tab id, `--active` for the focused tab, or `--url` (optional `--title`). One match needs an approval. Several matches are listed and not adopted. The side panel can share the current tab into a session directly. |
+| `tabs_adopt` | Move an already-open tab into the session group. Pass a tab id, `--active` for the focused tab, or `--url` (optional `--title`). One match needs an approval, except in YOLO mode. Several matches are listed and not adopted. The side panel can share the current tab into a session directly. |
 | `navigate` | URL, back, forward, or reload. Waits for load, then network idle when asked. |
 | `screenshot` | JPEG (quality 70, width ≤ 1280) plus the scale factor that maps pixels back to CSS. Optional region. |
 | `click` | By `ref` (preferred) or `x,y`. Scrolls the ref into view and clicks its centre. |
@@ -217,7 +217,7 @@ You stay in control of a `debugger` + `nativeMessaging` + `<all_urls>` extension
 - **Notifications.** When TabPilot needs you — a site approval, a risky action, a rule that asks, a tab adoption, or a handoff — it sends a system notification unless the side panel is open and Chrome is the focused app. Answer from the notification (Allow once / Deny, or I'm done for a handoff) without switching to Chrome, or click it to focus the right window and tab with the side panel open; if unanswered it reminds you once after 60 s and once more 15 s before the timeout, then clears. If nothing appears, allow notifications for Google Chrome in macOS System Settings → Notifications and check Focus modes.
 - **Blocklist.** Banking, payment, password-manager, and government-ID domains, plus your own patterns. Enterprise policy uses `managed_schema.json` (`blockedUrlPatterns`, `allowedAgents`), the same shape as a managed Chromium policy.
 - **High-risk confirmation.** By default, clicks whose accessible name matches pay, buy, place order, send, delete, transfer, publish, or submit payment need a user OK on sites that are not allowlisted.
-- **YOLO Mode.** Enable it from the side panel to auto-approve eligible site and high-risk prompts. The blocklist, managed agent restrictions, and kill switch still apply.
+- **YOLO Mode.** Enable it from the side panel and TabPilot stops asking for permission: sites, high-risk clicks, adopting an open tab, and `ask` site rules all go ahead. Blocked and read-only sites, account checks, managed agent restrictions, and the kill switch still apply. A handoff still waits for you.
 - **Passwords and cookies.** TabPilot does not read `input[type=password]` values, autofill cards, read `chrome://` or other extension pages, or read cookies through the API.
 - **Visible overlay.** A coloured border, the agent name, and an animated cursor sit on every tab being driven.
 - **Kill switch.** `Cmd+Shift+.` (or the side-panel button) detaches every debugger, rejects queued calls, and pauses sessions until you resume.

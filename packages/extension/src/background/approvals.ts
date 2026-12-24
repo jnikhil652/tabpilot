@@ -423,7 +423,8 @@ export class ApprovalManager {
     this.#yoloMode = enabled;
     if (enabled) {
       for (const [id, entry] of this.#pending) {
-        if (entry.info.kind === 'site' || entry.info.kind === 'high_risk') {
+        // A handoff waits for the user to do something, so it is not a permission prompt.
+        if (entry.info.kind !== 'handoff') {
           void this.resolveApproval(id, 'allow_once');
         }
       }
@@ -650,11 +651,14 @@ export class ApprovalManager {
     await this.#storeIfGranted(input.origin, input.agentName, decision);
   }
 
-  /** A site rule asks every time, also in YOLO mode. The answer is never stored. */
+  /** A site rule asks every time, except in YOLO mode. The answer is never stored. */
   async requestRuleConfirmation(
     input: Omit<PendingApprovalInfo, 'id' | 'kind' | 'createdAt' | 'timeoutMs'>,
   ): Promise<void> {
     await this.#ensureLoaded();
+    if (this.#yoloMode) {
+      return;
+    }
     const decision = await this.#request({ ...input, kind: 'rule' });
     if (decision === 'deny' || decision === 'block') {
       throw new ToolError(
@@ -691,6 +695,11 @@ export class ApprovalManager {
     description?: string;
   }): Promise<void> {
     await this.#ensureLoaded();
+    if (this.#yoloMode) {
+      // No prompt, but the blocklist, block rules and managed policy still apply.
+      await this.checkOriginAccess(input.sessionId, input.agentName, input.url, 'tabs_adopt');
+      return;
+    }
     const origin = originOf(input.url) ?? 'unknown origin';
     const decision = await this.#request({
       kind: 'adopt',
@@ -710,6 +719,10 @@ export class ApprovalManager {
         'Open a tab with tabs_create instead',
         { tabId: input.tabId, origin },
       );
+    }
+    if (this.#yoloMode) {
+      // YOLO mode may have been turned on while this waited.
+      await this.checkOriginAccess(input.sessionId, input.agentName, input.url, 'tabs_adopt');
     }
     if (origin !== 'unknown origin') {
       await this.#storeIfGranted(origin, input.agentName, decision);

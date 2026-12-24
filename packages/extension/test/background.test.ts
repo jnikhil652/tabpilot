@@ -685,6 +685,44 @@ describe('ApprovalManager', () => {
     expect((await local.get('tabpilot.yoloMode'))['tabpilot.yoloMode']).toBe(true);
   });
 
+  it('never asks for permission in YOLO mode, but refuses to adopt a blocked tab', async () => {
+    const { manager, notifications } = managerFor();
+    await manager.setYoloMode(true);
+    const adopt = (url: string) =>
+      manager.requestAdoptApproval({ sessionId: 's', agentName: 'codex', tabId: 7, url });
+    await expect(adopt('https://example.com/a')).resolves.toBeUndefined();
+    await expect(adopt('https://www.chase.com/login')).rejects.toMatchObject({
+      code: TabPilotErrorCode.BLOCKED_URL,
+    });
+    await expect(
+      manager.requestRuleConfirmation({
+        sessionId: 's', agentName: 'codex', origin: 'https://example.com', description: 'merge',
+      }),
+    ).resolves.toBeUndefined();
+    expect(manager.listPending()).toEqual([]);
+    expect(notifications).toEqual([]);
+  });
+
+  it('settles waiting adopt and rule prompts when YOLO mode is enabled, but not a handoff', async () => {
+    const { manager } = managerFor({}, 5_000);
+    const base = { sessionId: 's', agentName: 'codex' };
+    const ok = manager.requestAdoptApproval({ ...base, tabId: 7, url: 'https://example.com/' });
+    const bank = manager.requestAdoptApproval({ ...base, tabId: 8, url: 'https://www.chase.com/' });
+    const rule = manager.requestRuleConfirmation({ ...base, origin: 'https://example.com', description: 'merge' });
+    const handoff = manager.requestHandoff({ ...base, origin: 'https://example.com', description: 'log in' }, 5_000, () => {});
+    await vi.waitFor(() => expect(manager.listPending()).toHaveLength(4));
+    const bankRefused = expect(bank).rejects.toMatchObject({ code: TabPilotErrorCode.BLOCKED_URL });
+    await manager.setYoloMode(true);
+    await expect(ok).resolves.toBeUndefined();
+    await expect(rule).resolves.toBeUndefined();
+    await bankRefused;
+    const [left] = manager.listPending();
+    expect(manager.listPending()).toHaveLength(1);
+    expect(left?.kind).toBe('handoff');
+    await manager.resolveApproval(left!.id, 'allow_once');
+    await expect(handoff).resolves.toBeUndefined();
+  });
+
   it('rejects blocked URLs and managed policy before asking the user', async () => {
     const blocked = managerFor();
     await expect(
