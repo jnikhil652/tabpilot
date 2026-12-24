@@ -5,7 +5,7 @@
  *
  *  1. puts a launcher and the native-messaging wrapper under `~/.tabpilot/bin`
  *  2. writes `com.tabpilot.host.json` into every Chromium browser it finds
- *  3. copies the shared TabPilot skill and runs `agents-sync`
+ *  3. copies the shared TabPilot skill, runs `agents-sync` and links it for Claude Code
  *
  * MCP config merges are opt-in (`mcp: true` / `tabpilot install --mcp`). When
  * they run, they never overwrite an unrelated agent setting.
@@ -906,6 +906,38 @@ async function syncSkills(
   }
 }
 
+/** Claude Code only reads `~/.claude/skills`, so it needs a link to the shared skill. */
+function claudeSkillLink(ctx: ResolvedInstallerOptions): { link: string; target: string } {
+  return {
+    link: path.join(ctx.homeDir, '.claude', 'skills', 'tabpilot'),
+    target: path.join(ctx.homeDir, '.agents', 'skills', 'tabpilot'),
+  };
+}
+
+function linkClaudeSkill(ctx: ResolvedInstallerOptions, report: InstallReport): void {
+  if (!fs.existsSync(path.join(ctx.homeDir, '.claude'))) {
+    return;
+  }
+  const { link, target } = claudeSkillLink(ctx);
+  // Keep whatever is there, including the user's own copy or another link.
+  if (fs.lstatSync(link, { throwIfNoEntry: false }) !== undefined) {
+    action(report, 'claude-skill', link, 'unchanged');
+    return;
+  }
+  if (ctx.dryRun) {
+    action(report, 'claude-skill', link, 'would-create');
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link, ctx.platform === 'win32' ? 'junction' : 'dir');
+    action(report, 'claude-skill', link, 'created');
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    report.warnings.push(`cannot link the skill for Claude Code (${message}); link ${link} to ${target}`);
+  }
+}
+
 async function installSkill(
   ctx: ResolvedInstallerOptions,
   report: InstallReport,
@@ -931,6 +963,7 @@ async function installSkill(
 
   writeManagedFile(report, 'skill', destination, content);
   await syncSkills(ctx, report);
+  linkClaudeSkill(ctx, report);
 }
 
 function printReport(report: InstallReport, write: (text: string) => void): void {
@@ -1057,6 +1090,15 @@ export async function runUninstall(options: InstallerOptions = {}): Promise<Inst
     }
   } catch {
     // No link.
+  }
+
+  const claude = claudeSkillLink(ctx);
+  try {
+    if (fs.readlinkSync(claude.link) === claude.target) {
+      removeManagedFile(report, 'claude-skill', claude.link);
+    }
+  } catch {
+    // No link, or the user's own folder.
   }
 
   const skillDir = path.join(ctx.homeDir, '.agents', 'skills', 'tabpilot');

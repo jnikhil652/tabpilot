@@ -51,7 +51,7 @@ export interface FormattedMcpResult {
 }
 
 export const MCP_SERVER_NAME = 'tabpilot';
-export const MCP_SERVER_VERSION = '0.9.1';
+export const MCP_SERVER_VERSION = '0.9.2';
 
 const UNTRUSTED_OPEN = '<untrusted-page-content>';
 

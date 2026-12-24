@@ -75,7 +75,7 @@ node packages/cli/dist/index.js install --extension-id <id>
 tabpilot doctor
 ```
 
-`tabpilot install` writes `~/.tabpilot/bin/tabpilot` (a Node launcher from source, or a copy of the standalone binary), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that file exists). Agents with the skill call `tabpilot <tool>` directly.
+`tabpilot install` writes `~/.tabpilot/bin/tabpilot` (a Node launcher from source, or a copy of the standalone binary), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that file exists, and links the skill into `~/.claude/skills` when Claude Code is set up). Agents with the skill call `tabpilot <tool>` directly.
 
 `tabpilot doctor` prints the CLI version and the broker's `daemonVersion` from `hello_ack`. A missing or different version means a stale broker is still bound to `~/.tabpilot/run.sock`. `tabpilot doctor --restart` sends `shutdown` and starts the current build. The CLI also restarts a stale broker once, by itself, after `hello`. A socket connect that fails with EACCES or EPERM is `PERMISSION_DENIED` (often an agent sandbox blocking Unix sockets) and is not reported as a missing daemon.
 

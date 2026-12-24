@@ -31,6 +31,8 @@ import { NEXT_STEPS, ToolError } from './errors.js';
 export const APPROVALS_STORAGE_KEY = 'tabpilot.approvals';
 export const SITE_SETTINGS_STORAGE_KEY = 'tabpilot.siteSettings';
 export const YOLO_MODE_STORAGE_KEY = 'tabpilot.yoloMode';
+/** Chrome normally answers within 3 seconds of a cold start. */
+const MANAGED_POLICY_TIMEOUT_MS = 3_000;
 export const READ_ONLY_STORAGE_KEY = 'tabpilot.readOnly';
 export const REPLAY_STORAGE_KEY = 'tabpilot.replayShots';
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
@@ -353,7 +355,7 @@ export class ApprovalManager {
   #loaded = false;
   #loadPromise?: Promise<void>;
   #managed?: ManagedPolicy;
-  #managedLoaded = false;
+  #managedWait?: Promise<void>;
   #panelOpen = false;
   #yoloMode = false;
   #readOnly = false;
@@ -442,32 +444,54 @@ export class ApprovalManager {
 
   // -- policy ---------------------------------------------------------------
 
+  /**
+   * Every caller shares one read. Chrome can take seconds to load the policy after a
+   * start, and sometimes never answers, so the wait is capped. A late answer still
+   * applies to every call after it.
+   */
   async getManagedPolicy(): Promise<ManagedPolicy> {
-    if (this.#managedLoaded) {
-      return this.#managed ?? {};
+    if (this.#managed === undefined) {
+      this.#managedWait ??= this.#waitForManagedPolicy();
+      await this.#managedWait;
     }
-    this.#managedLoaded = true;
+    return this.#managed ?? {};
+  }
+
+  async #waitForManagedPolicy(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = this.#readManagedPolicy().then((policy) => {
+      this.#managed = policy;
+    });
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        this.#logger('Chrome did not return the managed policy in time; continuing without it');
+        resolve();
+      }, MANAGED_POLICY_TIMEOUT_MS);
+    });
+    await Promise.race([read, timeout]);
+    clearTimeout(timer);
+  }
+
+  async #readManagedPolicy(): Promise<ManagedPolicy> {
     const managed = this.#chrome.storage?.managed;
     if (managed === undefined) {
       return {};
     }
     try {
-      const raw = await managed.get();
-      const parsed = ManagedPolicySchema.safeParse(raw);
+      const parsed = ManagedPolicySchema.safeParse(await managed.get());
       if (parsed.success) {
-        this.#managed = parsed.data;
-      } else {
-        this.#logger('managed policy did not match managed_schema.json; ignoring it');
+        return parsed.data;
       }
+      this.#logger('managed policy did not match managed_schema.json; ignoring it');
     } catch (cause) {
       this.#logger(`cannot read managed policy: ${messageOf(cause)}`);
     }
-    return this.#managed ?? {};
+    return {};
   }
 
   async reloadManagedPolicy(): Promise<ManagedPolicy> {
-    this.#managedLoaded = false;
     this.#managed = undefined;
+    this.#managedWait = undefined;
     return this.getManagedPolicy();
   }
 

@@ -222,7 +222,7 @@ async function setupDispatcher(
   const completed: NavListener[] = [];
   const errored: NavListener[] = [];
   const emitCompleted = (): void => {
-    for (const listener of [...completed]) {
+    for (const listener of completed.slice()) {
       listener({ tabId: 1, frameId: 0, url: tab.url });
     }
   };

@@ -639,6 +639,38 @@ describe('installer, uninstaller and doctor', () => {
     );
   });
 
+  it('links the skill for Claude Code, and uninstall removes only that link', async () => {
+    const link = path.join(fixture.home, '.claude', 'skills', 'tabpilot');
+    const dry = await runInstall({ ...fixture.options, dryRun: true });
+    expect(dry.actions).toContainEqual(
+      expect.objectContaining({ kind: 'claude-skill', status: 'would-create' }),
+    );
+    expect(fs.existsSync(link)).toBe(false);
+
+    await runInstall(fixture.options);
+    expect(fs.readFileSync(path.join(link, 'SKILL.md'), 'utf8')).toBe('# TabPilot skill\n');
+    const again = await runInstall(fixture.options);
+    expect(again.errors).toEqual([]);
+    expect(again.actions).toContainEqual(
+      expect.objectContaining({ kind: 'claude-skill', status: 'unchanged' }),
+    );
+    await runUninstall(fixture.options);
+    expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+
+    // The user's own copy stays through install and uninstall.
+    fs.mkdirSync(link, { recursive: true });
+    fs.writeFileSync(path.join(link, 'SKILL.md'), 'mine');
+    await runInstall(fixture.options);
+    await runUninstall(fixture.options);
+    expect(fs.readFileSync(path.join(link, 'SKILL.md'), 'utf8')).toBe('mine');
+  });
+
+  it('does not create a Claude Code folder when Claude Code is not set up', async () => {
+    fs.rmSync(path.join(fixture.home, '.claude'), { recursive: true });
+    await runInstall(fixture.options);
+    expect(fs.existsSync(path.join(fixture.home, '.claude'))).toBe(false);
+  });
+
   it('uninstall removes TabPilot entries and keeps other MCP servers', async () => {
     await runInstall({ ...fixture.options, mcp: true });
 
