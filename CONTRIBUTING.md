@@ -30,7 +30,7 @@ pnpm build
 Load `packages/extension/dist` as an unpacked extension. Then:
 
 ```bash
-node packages/cli/dist/index.js install
+node packages/cli/dist/index.js install --extension-id <id from chrome://extensions>
 tabpilot doctor
 ```
 

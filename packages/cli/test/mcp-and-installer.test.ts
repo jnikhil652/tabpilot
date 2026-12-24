@@ -29,6 +29,7 @@ import {
   runDoctor,
   runInstall,
   runUninstall,
+  STORE_EXTENSION_ID,
 } from '../src/installer.js';
 import { createMcpToolHandler, formatMcpResult, mcpInputSchema } from '../src/mcp.js';
 
@@ -527,7 +528,10 @@ describe('installer, uninstaller and doctor', () => {
       description: 'TabPilot local browser bridge',
       path: wrapperPath,
       type: 'stdio',
-      allowed_origins: [`chrome-extension://${EXTENSION_ID}/`],
+      allowed_origins: [
+        `chrome-extension://${EXTENSION_ID}/`,
+        `chrome-extension://${STORE_EXTENSION_ID}/`,
+      ],
     });
 
     expect(fs.existsSync(wrapperPath)).toBe(true);
@@ -635,6 +639,38 @@ describe('installer, uninstaller and doctor', () => {
     );
   });
 
+  it('links the skill for Claude Code, and uninstall removes only that link', async () => {
+    const link = path.join(fixture.home, '.claude', 'skills', 'tabpilot');
+    const dry = await runInstall({ ...fixture.options, dryRun: true });
+    expect(dry.actions).toContainEqual(
+      expect.objectContaining({ kind: 'claude-skill', status: 'would-create' }),
+    );
+    expect(fs.existsSync(link)).toBe(false);
+
+    await runInstall(fixture.options);
+    expect(fs.readFileSync(path.join(link, 'SKILL.md'), 'utf8')).toBe('# TabPilot skill\n');
+    const again = await runInstall(fixture.options);
+    expect(again.errors).toEqual([]);
+    expect(again.actions).toContainEqual(
+      expect.objectContaining({ kind: 'claude-skill', status: 'unchanged' }),
+    );
+    await runUninstall(fixture.options);
+    expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+
+    // The user's own copy stays through install and uninstall.
+    fs.mkdirSync(link, { recursive: true });
+    fs.writeFileSync(path.join(link, 'SKILL.md'), 'mine');
+    await runInstall(fixture.options);
+    await runUninstall(fixture.options);
+    expect(fs.readFileSync(path.join(link, 'SKILL.md'), 'utf8')).toBe('mine');
+  });
+
+  it('does not create a Claude Code folder when Claude Code is not set up', async () => {
+    fs.rmSync(path.join(fixture.home, '.claude'), { recursive: true });
+    await runInstall(fixture.options);
+    expect(fs.existsSync(path.join(fixture.home, '.claude'))).toBe(false);
+  });
+
   it('uninstall removes TabPilot entries and keeps other MCP servers', async () => {
     await runInstall({ ...fixture.options, mcp: true });
 
@@ -700,30 +736,34 @@ describe('installer, uninstaller and doctor', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).allowed_origins).toEqual([
       `chrome-extension://${first}/`,
       `chrome-extension://${second}/`,
+      `chrome-extension://${STORE_EXTENSION_ID}/`,
     ]);
     await expect(runInstall({ ...fixture.options, extensionId: 'not-an-id' })).rejects.toThrow(
       'is not an extension id',
     );
   });
 
-  it('doctor accepts a real extension id without --extension-id and warns on the placeholder', async () => {
-    const realId = 'ffpgkodaedpnfpdpjmfepboplieleage';
+  it('allows the Web Store extension without --extension-id and replaces the old placeholder', async () => {
     const { extensionId: _extensionId, ...withoutExtensionId } = fixture.options;
-    const doctorSocket = path.join(fixture.home, '.tabpilot', 'run.sock');
+    const socketPath = path.join(fixture.home, '.tabpilot', 'run.sock');
+    const storeOnly = [`chrome-extension://${STORE_EXTENSION_ID}/`];
+    const chromeCheck = async (): Promise<string | undefined> =>
+      (await runDoctor({ ...withoutExtensionId, socketPath })).checks.find(
+        (check) => check.name === 'native-host:chrome',
+      )?.status;
 
-    await runInstall({ ...fixture.options, extensionId: realId });
-    const passing = await runDoctor({ ...withoutExtensionId, socketPath: doctorSocket });
-    const passStatus = new Map(passing.checks.map((check) => [check.name, check.status]));
-    expect(passStatus.get('native-host:chrome')).toBe('PASS');
-    expect(passStatus.get('native-host:brave')).toBe('PASS');
+    const first = await runInstall(withoutExtensionId);
+    const file = first.actions.find((entry) => entry.kind === 'native-host:chrome')?.path ?? '';
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    expect(manifest['allowed_origins']).toEqual(storeOnly);
+    expect(await chromeCheck()).toBe('PASS');
 
-    await runInstall({ ...fixture.options, extensionId: EXTENSION_ID });
-    const warning = await runDoctor({ ...withoutExtensionId, socketPath: doctorSocket });
-    const warnStatus = new Map(warning.checks.map((check) => [check.name, check.status]));
-    expect(warnStatus.get('native-host:chrome')).toBe('WARN');
-    expect(warnStatus.get('native-host:brave')).toBe('WARN');
-    expect(warning.checks.find((check) => check.name === 'native-host:chrome')?.detail).toContain(
-      EXTENSION_ID,
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...manifest, allowed_origins: [`chrome-extension://${EXTENSION_ID}/`] }),
     );
+    expect(await chromeCheck()).toBe('WARN');
+    await runInstall(withoutExtensionId);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).allowed_origins).toEqual(storeOnly);
   });
 });

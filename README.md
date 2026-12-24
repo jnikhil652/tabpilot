@@ -26,7 +26,7 @@ Chromium browsers only (Chrome, Brave, Edge, Arc, Dia, Comet, Chromium, and the 
                                 └──────┬──────┘    │        └── side panel (activity, approvals)    │
                        unix socket     │           └───────────────▲────────────────────────────────┘
                  ~/.tabpilot/run.sock  └──── tabpilot host ◀───────┘  Chrome native messaging (stdio,
-                                         (spawned by Chrome)           allowed_origins = our ext id)
+                                         (spawned by Chrome)           allowed_origins = our ext ids)
 ```
 
 | Process | Role |
@@ -37,7 +37,7 @@ Chromium browsers only (Chrome, Brave, Edge, Arc, Dia, Comet, Chromium, and the 
 | `tabpilot` CLI | Primary interface. The same tools as shell subcommands with JSON output. Agents reach it through `~/.agents/skills/tabpilot/SKILL.md`. |
 | `tabpilot mcp` | Optional stdio MCP server. One process per agent session, with its own tab group. Registered only by `tabpilot install --mcp`. |
 
-The daemon socket is `~/.tabpilot/run.sock` with mode `0600`. The native host manifest sets `allowed_origins` to this extension's id, so other local pages cannot impersonate it. There is no TCP or HTTP listener.
+The daemon socket is `~/.tabpilot/run.sock` with mode `0600`. The native host manifest sets `allowed_origins` to the Web Store extension and any unpacked id you add, so other local pages cannot impersonate it. There is no TCP or HTTP listener.
 
 Host, daemon, MCP, and CLI are one TypeScript program. `bun build --compile` produces a single `tabpilot` binary. The subcommand picks the role.
 
@@ -47,22 +47,16 @@ Wire format: [`docs/PROTOCOL.md`](docs/PROTOCOL.md). Design: [`docs/PLAN.md`](do
 
 ### Install on macOS or Linux
 
+1. Add [TabPilot from the Chrome Web Store](https://chromewebstore.google.com/detail/tabpilot/clihpjgdelefjabkhiknedanoimjjoda). It also works in Brave, Edge, Arc and other Chromium browsers.
+2. Install the command-line program and connect it:
+
 ```bash
 brew install jnikhil652/tap/tabpilot
-```
-
-Then add the extension:
-
-1. Download `tabpilot-extension-<version>.zip` from the [latest release](https://github.com/jnikhil652/tabpilot/releases/latest) and unzip it somewhere permanent.
-2. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select the unzipped `dist` folder.
-3. Copy the extension's id from that page and connect it:
-
-```bash
-tabpilot install --extension-id <id>
+tabpilot install
 tabpilot doctor
 ```
 
-Later `tabpilot install` runs keep the id. After `brew upgrade tabpilot`, run `tabpilot install` again. `tabpilot doctor` tells you when the installed copy, the daemon or the extension in any browser profile is a different version.
+After `brew upgrade tabpilot`, run `tabpilot install` again. The Web Store updates the extension by itself. `tabpilot doctor` tells you when the installed copy, the daemon or the extension in any browser profile needs an update.
 
 Every release also has standalone binaries for macOS, Linux and Windows, plus `SHA256SUMS`. They need no Node.js. Windows native messaging is not set up automatically yet.
 
@@ -74,14 +68,14 @@ Requirements: Node.js 22 or newer, pnpm 12 (see `packageManager` in `package.jso
 pnpm install && pnpm build
 ```
 
-Load `packages/extension/dist` as an unpacked extension, then use its id:
+Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and select `packages/extension/dist`. An unpacked copy has its own id, so copy it from that page and pass it once:
 
 ```bash
 node packages/cli/dist/index.js install --extension-id <id>
 tabpilot doctor
 ```
 
-`tabpilot install` writes `~/.tabpilot/bin/tabpilot` (a Node launcher from source, or a copy of the standalone binary), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that file exists). Agents with the skill call `tabpilot <tool>` directly.
+`tabpilot install` writes `~/.tabpilot/bin/tabpilot` (a Node launcher from source, or a copy of the standalone binary), symlinks it to `~/.local/bin/tabpilot`, writes native-messaging host manifests, and copies the skill to `~/.agents/skills/tabpilot/SKILL.md` (then runs `~/.agents/bin/agents-sync` when that file exists, and links the skill into `~/.claude/skills` when Claude Code is set up). Agents with the skill call `tabpilot <tool>` directly.
 
 `tabpilot doctor` prints the CLI version and the broker's `daemonVersion` from `hello_ack`. A missing or different version means a stale broker is still bound to `~/.tabpilot/run.sock`. `tabpilot doctor --restart` sends `shutdown` and starts the current build. The CLI also restarts a stale broker once, by itself, after `hello`. A socket connect that fails with EACCES or EPERM is `PERMISSION_DENIED` (often an agent sandbox blocking Unix sockets) and is not reported as a missing daemon.
 
@@ -183,7 +177,7 @@ CLI subcommands are the primary tool names. MCP uses the same names when it is e
 | `tabs_context` | This session's tabs: id, url, title, active (`active` marks the session's current tab, the one calls without a tab id go to). |
 | `tabs_create` | Open a tab inside the session's colour-coded group. It opens in the background so it never takes over the tab you are looking at; pass `--active` to bring it to the front. |
 | `tabs_close` | Close a tab that belongs to the session. |
-| `tabs_adopt` | Move an already-open tab into the session group. Pass a tab id, `--active` for the focused tab, or `--url` (optional `--title`). One match needs an approval. Several matches are listed and not adopted. The side panel can share the current tab into a session directly. |
+| `tabs_adopt` | Move an already-open tab into the session group. Pass a tab id, `--active` for the focused tab, or `--url` (optional `--title`). One match needs an approval, except in YOLO mode. Several matches are listed and not adopted. The side panel can share the current tab into a session directly. |
 | `navigate` | URL, back, forward, or reload. Waits for load, then network idle when asked. |
 | `screenshot` | JPEG (quality 70, width ≤ 1280) plus the scale factor that maps pixels back to CSS. Optional region. |
 | `click` | By `ref` (preferred) or `x,y`. Scrolls the ref into view and clicks its centre. |
@@ -223,7 +217,7 @@ You stay in control of a `debugger` + `nativeMessaging` + `<all_urls>` extension
 - **Notifications.** When TabPilot needs you — a site approval, a risky action, a rule that asks, a tab adoption, or a handoff — it sends a system notification unless the side panel is open and Chrome is the focused app. Answer from the notification (Allow once / Deny, or I'm done for a handoff) without switching to Chrome, or click it to focus the right window and tab with the side panel open; if unanswered it reminds you once after 60 s and once more 15 s before the timeout, then clears. If nothing appears, allow notifications for Google Chrome in macOS System Settings → Notifications and check Focus modes.
 - **Blocklist.** Banking, payment, password-manager, and government-ID domains, plus your own patterns. Enterprise policy uses `managed_schema.json` (`blockedUrlPatterns`, `allowedAgents`), the same shape as a managed Chromium policy.
 - **High-risk confirmation.** By default, clicks whose accessible name matches pay, buy, place order, send, delete, transfer, publish, or submit payment need a user OK on sites that are not allowlisted.
-- **YOLO Mode.** Enable it from the side panel to auto-approve eligible site and high-risk prompts. The blocklist, managed agent restrictions, and kill switch still apply.
+- **YOLO Mode.** Enable it from the side panel and TabPilot stops asking for permission: sites, high-risk clicks, adopting an open tab, and `ask` site rules all go ahead. Blocked and read-only sites, account checks, managed agent restrictions, and the kill switch still apply. A handoff still waits for you.
 - **Passwords and cookies.** TabPilot does not read `input[type=password]` values, autofill cards, read `chrome://` or other extension pages, or read cookies through the API.
 - **Visible overlay.** A coloured border, the agent name, and an animated cursor sit on every tab being driven.
 - **Kill switch.** `Cmd+Shift+.` (or the side-panel button) detaches every debugger, rejects queued calls, and pauses sessions until you resume.

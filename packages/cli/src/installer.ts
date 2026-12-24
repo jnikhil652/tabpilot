@@ -5,7 +5,7 @@
  *
  *  1. puts a launcher and the native-messaging wrapper under `~/.tabpilot/bin`
  *  2. writes `com.tabpilot.host.json` into every Chromium browser it finds
- *  3. copies the shared TabPilot skill and runs `agents-sync`
+ *  3. copies the shared TabPilot skill, runs `agents-sync` and links it for Claude Code
  *
  * MCP config merges are opt-in (`mcp: true` / `tabpilot install --mcp`). When
  * they run, they never overwrite an unrelated agent setting.
@@ -37,10 +37,13 @@ import { CLI_VERSION } from './version.js';
 export const NATIVE_HOST_NAME = 'com.tabpilot.host';
 export const NATIVE_HOST_DESCRIPTION = 'TabPilot local browser bridge';
 export const MCP_SERVER_KEY = 'tabpilot';
+/** TabPilot's id on the Chrome Web Store. Every install allows it. */
+export const STORE_EXTENSION_ID = 'clihpjgdelefjabkhiknedanoimjjoda';
 /**
- * Placeholder unpacked-extension id. Real installs pass `extensionId` (or set
- * `TABPILOT_EXTENSION_ID`), because Chrome derives the id from the unpacked path
- * unless the manifest pins a `key`.
+ * Placeholder that installs before 0.9.1 wrote when no id was given. It is only
+ * recognised so a reinstall can drop it. An unpacked copy still needs
+ * `extensionId` (or `TABPILOT_EXTENSION_ID`), because Chrome derives its id from
+ * the folder path.
  */
 export const DEFAULT_EXTENSION_ID = 'abcdefghijklmnopabcdefghijklmnop';
 
@@ -634,10 +637,10 @@ function nativeHostManifest(
   wrapperPath: string,
   manifestPath: string,
 ): string {
-  // Without an explicit id, keep the working ones: replacing them with the
-  // placeholder would disconnect the browser.
+  // Without an explicit id, keep the ones already allowed, so an unpacked copy
+  // stays connected. The store extension is always allowed as well.
   const wanted = ctx.extensionIds.length > 0 ? ctx.extensionIds : installedExtensionIds(manifestPath);
-  const ids = wanted.length > 0 ? [...new Set(wanted)] : [DEFAULT_EXTENSION_ID];
+  const ids = [...new Set([...wanted, STORE_EXTENSION_ID])];
   return `${JSON.stringify(
     {
       name: NATIVE_HOST_NAME,
@@ -903,6 +906,38 @@ async function syncSkills(
   }
 }
 
+/** Claude Code only reads `~/.claude/skills`, so it needs a link to the shared skill. */
+function claudeSkillLink(ctx: ResolvedInstallerOptions): { link: string; target: string } {
+  return {
+    link: path.join(ctx.homeDir, '.claude', 'skills', 'tabpilot'),
+    target: path.join(ctx.homeDir, '.agents', 'skills', 'tabpilot'),
+  };
+}
+
+function linkClaudeSkill(ctx: ResolvedInstallerOptions, report: InstallReport): void {
+  if (!fs.existsSync(path.join(ctx.homeDir, '.claude'))) {
+    return;
+  }
+  const { link, target } = claudeSkillLink(ctx);
+  // Keep whatever is there, including the user's own copy or another link.
+  if (fs.lstatSync(link, { throwIfNoEntry: false }) !== undefined) {
+    action(report, 'claude-skill', link, 'unchanged');
+    return;
+  }
+  if (ctx.dryRun) {
+    action(report, 'claude-skill', link, 'would-create');
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link, ctx.platform === 'win32' ? 'junction' : 'dir');
+    action(report, 'claude-skill', link, 'created');
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    report.warnings.push(`cannot link the skill for Claude Code (${message}); link ${link} to ${target}`);
+  }
+}
+
 async function installSkill(
   ctx: ResolvedInstallerOptions,
   report: InstallReport,
@@ -928,6 +963,7 @@ async function installSkill(
 
   writeManagedFile(report, 'skill', destination, content);
   await syncSkills(ctx, report);
+  linkClaudeSkill(ctx, report);
 }
 
 function printReport(report: InstallReport, write: (text: string) => void): void {
@@ -1056,6 +1092,15 @@ export async function runUninstall(options: InstallerOptions = {}): Promise<Inst
     // No link.
   }
 
+  const claude = claudeSkillLink(ctx);
+  try {
+    if (fs.readlinkSync(claude.link) === claude.target) {
+      removeManagedFile(report, 'claude-skill', claude.link);
+    }
+  } catch {
+    // No link, or the user's own folder.
+  }
+
   const skillDir = path.join(ctx.homeDir, '.agents', 'skills', 'tabpilot');
   if (fs.existsSync(skillDir)) {
     if (ctx.dryRun) {
@@ -1105,7 +1150,7 @@ function extensionIdFromOrigin(origin: unknown): string | undefined {
 
 /**
  * With an explicit `--extension-id`, that exact origin must be listed.
- * Without one, any real 32-char id passes; the placeholder and empty lists warn.
+ * Without one, the store extension must be listed, as every install since 0.9.1 does.
  */
 function checkNativeHostOrigin(
   origins: readonly unknown[],
@@ -1122,24 +1167,13 @@ function checkNativeHostOrigin(
     };
   }
 
-  let sawPlaceholder = false;
-  for (const origin of origins) {
-    const id = extensionIdFromOrigin(origin);
-    if (id === undefined) {
-      continue;
-    }
-    if (id === DEFAULT_EXTENSION_ID) {
-      sawPlaceholder = true;
-      continue;
-    }
-    return { ok: true, detail: `chrome-extension://${id}/` };
+  const storeOrigin = `chrome-extension://${STORE_EXTENSION_ID}/`;
+  if (origins.includes(storeOrigin)) {
+    return { ok: true, detail: storeOrigin };
   }
-
   return {
     ok: false,
-    detail: sawPlaceholder
-      ? `manifest still uses the placeholder extension id ${DEFAULT_EXTENSION_ID} — rerun install with --extension-id`
-      : 'manifest does not allow a chrome extension origin — rerun install with --extension-id',
+    detail: 'manifest does not allow the Chrome Web Store extension — rerun "tabpilot install"',
   };
 }
 

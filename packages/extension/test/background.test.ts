@@ -685,6 +685,84 @@ describe('ApprovalManager', () => {
     expect((await local.get('tabpilot.yoloMode'))['tabpilot.yoloMode']).toBe(true);
   });
 
+  it('applies the managed policy to every call while Chrome is still loading it', async () => {
+    const { chromeApi } = createApprovalChrome();
+    let loaded = (_policy: Record<string, unknown>): void => undefined;
+    const policy = new Promise<Record<string, unknown>>((resolve) => {
+      loaded = resolve;
+    });
+    chromeApi.storage.managed.get = () => policy;
+    const manager = new ApprovalManager({ chromeApi });
+    managers.push(manager);
+    await manager.setYoloMode(true);
+    const calls = ['s1', 's2'].map((session) =>
+      expect(
+        manager.checkOriginAccess(session, 'codex', 'https://intranet.corp/hr'),
+      ).rejects.toMatchObject({ code: TabPilotErrorCode.BLOCKED_URL }),
+    );
+    loaded({ blockedUrlPatterns: ['intranet.corp'] });
+    await Promise.all(calls);
+  });
+
+  it('goes on when Chrome never returns the managed policy, and applies a late one', async () => {
+    vi.useFakeTimers();
+    const { chromeApi } = createApprovalChrome();
+    let loaded = (_policy: Record<string, unknown>): void => undefined;
+    const policy = new Promise<Record<string, unknown>>((resolve) => {
+      loaded = resolve;
+    });
+    chromeApi.storage.managed.get = () => policy;
+    const manager = new ApprovalManager({ chromeApi });
+    managers.push(manager);
+    await manager.setYoloMode(true);
+    const check = () => manager.checkOriginAccess('s', 'codex', 'https://intranet.corp/hr');
+    const first = check();
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(first).resolves.toEqual({ decision: 'allow_once' });
+    await expect(check()).resolves.toEqual({ decision: 'allow_once' });
+    loaded({ blockedUrlPatterns: ['intranet.corp'] });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(check()).rejects.toMatchObject({ code: TabPilotErrorCode.BLOCKED_URL });
+  });
+
+  it('never asks for permission in YOLO mode, but refuses to adopt a blocked tab', async () => {
+    const { manager, notifications } = managerFor();
+    await manager.setYoloMode(true);
+    const adopt = (url: string) =>
+      manager.requestAdoptApproval({ sessionId: 's', agentName: 'codex', tabId: 7, url });
+    await expect(adopt('https://example.com/a')).resolves.toBeUndefined();
+    await expect(adopt('https://www.chase.com/login')).rejects.toMatchObject({
+      code: TabPilotErrorCode.BLOCKED_URL,
+    });
+    await expect(
+      manager.requestRuleConfirmation({
+        sessionId: 's', agentName: 'codex', origin: 'https://example.com', description: 'merge',
+      }),
+    ).resolves.toBeUndefined();
+    expect(manager.listPending()).toEqual([]);
+    expect(notifications).toEqual([]);
+  });
+
+  it('settles waiting adopt and rule prompts when YOLO mode is enabled, but not a handoff', async () => {
+    const { manager } = managerFor({}, 5_000);
+    const base = { sessionId: 's', agentName: 'codex' };
+    const ok = manager.requestAdoptApproval({ ...base, tabId: 7, url: 'https://example.com/' });
+    const bank = manager.requestAdoptApproval({ ...base, tabId: 8, url: 'https://www.chase.com/' });
+    const rule = manager.requestRuleConfirmation({ ...base, origin: 'https://example.com', description: 'merge' });
+    const handoff = manager.requestHandoff({ ...base, origin: 'https://example.com', description: 'log in' }, 5_000, () => {});
+    await vi.waitFor(() => expect(manager.listPending()).toHaveLength(4));
+    const bankRefused = expect(bank).rejects.toMatchObject({ code: TabPilotErrorCode.BLOCKED_URL });
+    await manager.setYoloMode(true);
+    await expect(ok).resolves.toBeUndefined();
+    await expect(rule).resolves.toBeUndefined();
+    await bankRefused;
+    const [left] = manager.listPending();
+    expect(manager.listPending()).toHaveLength(1);
+    expect(left?.kind).toBe('handoff');
+    await manager.resolveApproval(left!.id, 'allow_once');
+    await expect(handoff).resolves.toBeUndefined();
+  });
+
   it('rejects blocked URLs and managed policy before asking the user', async () => {
     const blocked = managerFor();
     await expect(
