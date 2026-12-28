@@ -108,8 +108,9 @@ Unix socket with mode `0600`, so it is limited to the user's own processes. Ther
 - **Per-tab lock**: one session acts on a tab at a time. CDP attaches per tab, so two sessions can work in
   different tabs in parallel. Input to the *focused window* (real mouse moves) is queued globally, because only
   one OS-level focus exists. Agent clicks go through CDP `Input.dispatch*` without needing focus where possible.
-- **Session end**: when the MCP connection closes, the group is collapsed and kept for 10 min, then closed.
-  "Keep tabs" in the side panel pins it.
+- **Session end**: when the MCP connection closes, the group is collapsed and kept for 10 min. Then only tabs the
+  agent opened in the background and the user never looked at are closed. Tabs the user viewed or shared leave the
+  group and stay open. "Keep tabs" in the side panel keeps them all.
 - **Multiple browsers/profiles**: every extension profile has an immutable `browserId` (`br_profile_<uuid>`,
   persisted in `chrome.storage.local`) and an optional alias set in the side panel. `list_browsers` shows both;
   `select_browser` / `--browser` accepts either. A pinned session never silently falls back to another profile —

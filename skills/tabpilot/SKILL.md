@@ -123,7 +123,11 @@ tabpilot flow run <name> --input '{"title":"Hello"}' --session <name> --agent <a
   `tabpilot flow draft <flow> --session <name>`, then
   `tabpilot flow save <flow>.draft.json --check-text "<text that proves success>"`.
   Offer this to the user; do not save flows unasked. Typed values are never
-  stored: they become inputs. Fix every entry in `problems` first.
+  stored: they become inputs. Fix every entry in `problems` first, and check `notes`:
+  those steps use an element by its place on the page.
+- **Several elements with the same name:** add `"row": "<text in that table row>"` to the
+  target, or `"nth": 2`. Prefer `row`, which may hold `{{inputs.name}}`; `nth` clicks
+  whatever is in that place. Both need `minTabPilotVersion` 0.9.4.
 - **The user recorded it by hand:** draft from the `rec_…` id in the side panel.
 - **Test without clicking:** `tabpilot flow check <flow>`.
 - **A target is missing:** the error lists `suggestions`. Check that one is really

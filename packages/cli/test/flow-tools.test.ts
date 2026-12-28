@@ -145,3 +145,23 @@ describe('flow check and fix', () => {
     expect(() => fixFlow('../x', 1, button('x'))).toThrow('flow name');
   });
 });
+
+describe('targets by place', () => {
+  const edit = { action: 'click', target: { role: 'button', name: 'Edit', row: '{{inputs.title}}', nth: 1 } };
+
+  it('needs a version that knows them, and a name or a number', () => {
+    expect(() => make([edit], { minTabPilotVersion: '0.9.3' })).toThrow('need 0.9.4');
+    const unnamed = { action: 'click', target: { role: 'button', name: '' } };
+    expect(() => make([unnamed], { minTabPilotVersion: '0.9.4' })).toThrow('needs nth');
+  });
+
+  it('sends the row and number, and refuses an extension that would ignore them', async () => {
+    const flow = make([edit], { minTabPilotVersion: '0.9.4' });
+    const now = browser(() => did('click'), '0.9.4');
+    await executeSavedFlow(flow, { title: 'SHEC7' }, now.call, { browserId: 'b' });
+    expect(now.steps[0]).toMatchObject({ action: 'click', name: 'Edit', row: 'SHEC7', nth: 1 });
+    const old = browser(() => did('click'), '0.9.2');
+    await expect(executeSavedFlow(flow, { title: 'SHEC7' }, old.call, { browserId: 'b' })).rejects.toThrow('0.9.4 or later');
+    expect(old.steps).toEqual([]);
+  });
+});

@@ -760,32 +760,62 @@ export function suggestTargets(
     .map((match) => ({ role: match.role, name: match.name }));
 }
 
+/** Role used for clickable text without a role of its own, such as a styled div. */
+export const GENERIC_ROLE = 'generic';
+/** Longer text belongs to a container, not to one control. */
+const MAX_GENERIC_NAME = 160;
+
+export interface TargetPlace {
+  /** Counted from 1, after `row`. */
+  nth?: number;
+  /** Only elements in a table row that contains this text. */
+  row?: string;
+}
+
 export function findExactElements(
   root: Document,
   role: string,
   name: string,
   registry: RefRegistry = refRegistry,
+  place: TargetPlace = {},
 ): FindMatch[] {
   const expectedRole = normalize(role);
   const expectedName = normalize(name);
-  const found: Element[] = [];
+  const generic = expectedRole === GENERIC_ROLE;
+  if (generic && (expectedName === '' || expectedName.length > MAX_GENERIC_NAME)) return [];
+  let found: Element[] = [];
   for (const el of collectElements(root)) {
     // Iframe nodes report coordinates in their own viewport. Until flow actions
     // support frame-relative CDP sessions, keep targets in the top document.
     if (el.ownerDocument !== root) continue;
-    if (normalize(getRole(el) ?? '') !== expectedRole || normalize(getAccessibleName(el)) !== expectedName) {
+    if (
+      normalize(getRole(el) ?? GENERIC_ROLE) !== expectedRole ||
+      normalize(getAccessibleName(el)) !== expectedName
+    ) {
       continue;
     }
     found.push(el);
   }
+  if (generic) {
+    // Wrappers repeat the text of the element inside them. Keep the innermost.
+    found = found.filter((el) => !found.some((other) => other !== el && el.contains(other)));
+  }
   // Sites often keep a hidden copy for another screen size. It cannot be used,
   // so it does not make a visible element ambiguous.
   const visible = found.length > 1 ? found.filter(isRendered) : found;
-  return (visible.length > 0 ? visible : found).map((el) => {
+  let chosen = visible.length > 0 ? visible : found;
+  if (place.row !== undefined) {
+    const text = normalize(place.row);
+    chosen = chosen.filter((el) =>
+      normalize(el.closest('tr, [role="row"]')?.textContent ?? '').includes(text),
+    );
+  }
+  if (place.nth !== undefined) chosen = chosen.slice(place.nth - 1, place.nth);
+  return chosen.map((el) => {
     const rect = el.getBoundingClientRect();
     return {
       ref: registry.assign(el),
-      role: getRole(el) ?? '',
+      role: getRole(el) ?? (generic ? GENERIC_ROLE : ''),
       name: getAccessibleName(el),
       text: truncate(normalize(el.textContent ?? ''), MAX_TEXT_CHARS),
       score: 1,

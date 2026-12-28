@@ -625,20 +625,29 @@ export const FetchHandleInputSchema = z.object({
 export const FetchHandleOutputSchema = z.record(z.string(), z.unknown());
 
 /** One guarded saved-flow click or fill, resolved against a fresh DOM snapshot. */
+/** Picks one of several elements with the same role and name. An empty name needs `nth`. */
+export const flowPlaceFields = {
+  /** Counted from 1, in page order, after `row`. */
+  nth: z.number().int().min(1).max(500).optional(),
+  /** Only elements inside a table row that contains this text. */
+  row: z.string().min(1).max(160).optional(),
+};
 export const FlowStepInputSchema = z.discriminatedUnion('action', [
   z.object({
     tabId: z.number().int().nonnegative(),
     expectedOrigin: z.string().url(),
     action: z.literal('click'),
     role: z.string().min(1),
-    name: z.string().min(1),
+    name: z.string(),
+    ...flowPlaceFields,
   }).strict(),
   z.object({
     tabId: z.number().int().nonnegative(),
     expectedOrigin: z.string().url(),
     action: z.literal('fill'),
     role: z.string().min(1),
-    name: z.string().min(1),
+    name: z.string(),
+    ...flowPlaceFields,
     text: z.string(),
   }).strict(),
   /** Look only: is the target there once? If not, what is close to it? */
@@ -647,7 +656,8 @@ export const FlowStepInputSchema = z.discriminatedUnion('action', [
     expectedOrigin: z.string().url(),
     action: z.literal('check'),
     role: z.string().min(1),
-    name: z.string().min(1),
+    name: z.string(),
+    ...flowPlaceFields,
     /** Give a loading page time to show the target. */
     wait: z.boolean().optional(),
   }).strict(),
@@ -657,7 +667,8 @@ export const FlowStepInputSchema = z.discriminatedUnion('action', [
     expectedOrigin: z.string().url(),
     action: z.literal('extract'),
     role: z.string().min(1).optional(),
-    name: z.string().min(1).optional(),
+    name: z.string().optional(),
+    ...flowPlaceFields,
     as: z.enum(['text', 'table']).optional(),
     pattern: z.string().min(1).max(300).optional(),
   }).strict(),

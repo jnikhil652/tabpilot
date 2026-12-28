@@ -143,7 +143,10 @@ export function handleContentMessage(
         if (role === undefined || name === undefined) {
           return { ok: false, error: 'role and name are required' };
         }
-        const matches = findExactElements(doc, role, name, registry);
+        const matches = findExactElements(doc, role, name, registry, {
+          nth: asNumber(args['nth']),
+          row: asString(args['row']),
+        });
         return { ok: true, count: matches.length, matches: matches.slice(0, 2) };
       }
 

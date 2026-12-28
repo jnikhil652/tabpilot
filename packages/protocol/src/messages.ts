@@ -102,6 +102,8 @@ export const JournalTargetSchema = z.object({
   name: z.string(),
   /** True when no other element on the page has this role and name. */
   unique: z.boolean(),
+  /** Its place, from 1, among the elements with this role and name. Only when not unique. */
+  nth: z.number().int().positive().optional(),
   /** Link address, for links only. */
   href: z.string().optional(),
 });

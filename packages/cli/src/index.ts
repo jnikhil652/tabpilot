@@ -402,7 +402,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           const file = path.resolve(options.get('--out') ?? `${name}.draft.json`);
           fs.writeFileSync(file, `${JSON.stringify(draft, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
           process.stdout.write(
-            `${JSON.stringify({ ok: true, file, problems: draft.problems, suggestedCheck: draft.suggestedCheck, steps: (draft.flow['steps'] as unknown[]).length, inputs: Object.keys(draft.flow['inputs'] as object) }, null, 2)}\n`,
+            `${JSON.stringify({ ok: true, file, problems: draft.problems, notes: draft.notes, suggestedCheck: draft.suggestedCheck, steps: (draft.flow['steps'] as unknown[]).length, inputs: Object.keys(draft.flow['inputs'] as object) }, null, 2)}\n`,
           );
           return 0;
         }
@@ -443,7 +443,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           const given = new Map<string, string>();
           for (let i = 0; i < flags.length; i += 2) {
             const value = flags[i + 1];
-            if (!['--step', '--role', '--name'].includes(flags[i]!) || value === undefined)
+            if (!['--step', '--role', '--name', '--nth', '--row'].includes(flags[i]!) || value === undefined)
               throw new Error(`invalid flow fix option ${flags[i]}`);
             given.set(flags[i]!, value);
           }
@@ -451,10 +451,18 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
           const role = given.get('--role');
           const label = given.get('--name');
           if (name === undefined || !Number.isSafeInteger(step) || step < 1 || role === undefined || label === undefined)
-            throw new Error('usage: tabpilot flow fix <flow> --step <n> --role <role> --name <name>');
-          const fixed = fixFlow(name, step, { role, name: label });
+            throw new Error('usage: tabpilot flow fix <flow> --step <n> --role <role> --name <name> [--nth <n>] [--row <text>]');
+          const nth = given.get('--nth');
+          const row = given.get('--row');
+          const target = {
+            role,
+            name: label,
+            ...(nth === undefined ? {} : { nth: Number(nth) }),
+            ...(row === undefined ? {} : { row }),
+          };
+          const fixed = fixFlow(name, step, target);
           process.stdout.write(
-            `${JSON.stringify({ ok: true, flow: name, step, from: fixed.from, to: { role, name: label }, revision: fixed.revision })}\n`,
+            `${JSON.stringify({ ok: true, flow: name, step, from: fixed.from, to: target, revision: fixed.revision })}\n`,
           );
           return 0;
         }

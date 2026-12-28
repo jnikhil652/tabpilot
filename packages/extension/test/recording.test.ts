@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { RecordedActionPayloadSchema, type RecordedActionPayload } from '@tabpilot/protocol';
 
 import { RecordingManager } from '../src/background/recording';
-import { describeElement, Recorder, type RecordedAction } from '../src/content/recorder';
+import { describeElement, pointerTarget, Recorder, type RecordedAction } from '../src/content/recorder';
 
 type Listener = (arg: never) => void;
 function fakeChrome(store: Record<string, unknown> = {}, reply: unknown = { ok: true }) {
@@ -115,5 +115,35 @@ describe('Recorder', () => {
     document.body.innerHTML = '<label>Pin <input type="password" value="hunter2"></label><a href="https://a.example/x">X</a><a href="/y">X</a>';
     expect(describeElement(document.querySelector('input')!)).toEqual({ role: 'textbox', name: 'Pin', unique: true });
     expect(describeElement(document.querySelector('a')!)).toMatchObject({ unique: false, href: 'https://a.example/x' });
+  });
+
+  it('names icon-only controls after their icon, and gives repeated ones a place', () => {
+    document.body.innerHTML = `
+      <button><img alt="printer"></button>
+      <button><span aria-label="reload"></span></button>
+      <a href="https://files.example/1.pdf"><img alt="download"></a>
+      <a href="https://files.example/2.pdf"><img alt="download"></a>
+      <button><i></i></button>`;
+    const [print, reload, blank] = document.querySelectorAll('button');
+    expect(describeElement(print!)).toEqual({ role: 'button', name: 'printer', unique: true });
+    expect(describeElement(reload!)).toEqual({ role: 'button', name: 'reload', unique: true });
+    expect(describeElement(blank!)).toEqual({ role: 'button', name: '', unique: false, nth: 1 });
+    expect(describeElement(document.querySelectorAll('a')[1]!)).toEqual({
+      role: 'link', name: 'download', unique: false, nth: 2, href: 'https://files.example/2.pdf',
+    });
+  });
+
+  it('describes a clicked element that has no role of its own', () => {
+    document.body.innerHTML = `
+      <table><tr><th class="p"><span class="p"><svg class="p"></svg><b class="p">Order date</b></span></th></tr></table>
+      <div class="p"><i class="p"></i><span class="p">Unfulfilled</span></div>
+      <div class="p" id="bare"></div>`;
+    const isPointer = (el: Element) => el.classList.contains('p');
+    const target = (selector: string) =>
+      describeElement(pointerTarget(document.querySelector(selector)!, isPointer));
+    expect(target('b')).toEqual({ role: 'columnheader', name: 'Order date', unique: true });
+    expect(target('svg')).toEqual({ role: 'columnheader', name: 'Order date', unique: true });
+    expect(target('div i')).toEqual({ role: 'generic', name: 'Unfulfilled', unique: true });
+    expect(target('#bare')).toEqual({ role: '', name: '', unique: false });
   });
 });

@@ -412,7 +412,26 @@ export function getAccessibleName(
     return title;
   }
 
-  return options.textFallback === false ? '' : collapse(el.textContent ?? '');
+  if (options.textFallback === false) return '';
+  const text = collapse(el.textContent ?? '');
+  return text === '' && NAME_FROM_ICON_ROLES.has(getRole(el) ?? '') ? iconName(el) : text;
+}
+
+/** Controls that often hold only an icon. */
+const NAME_FROM_ICON_ROLES = new Set([
+  'button', 'link', 'tab', 'menuitem', 'option', 'switch', 'columnheader',
+]);
+
+/** The label of the first icon inside a control that has no text of its own. */
+function iconName(el: Element): string {
+  for (const icon of el.querySelectorAll('[aria-label], [alt], [title]')) {
+    if (icon.closest('[aria-hidden="true"]') !== null) continue;
+    for (const attribute of ['aria-label', 'alt', 'title']) {
+      const name = collapse(icon.getAttribute(attribute) ?? '');
+      if (name !== '') return name;
+    }
+  }
+  return '';
 }
 
 /** True when the element is a form control / link / focusable widget. */

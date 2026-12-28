@@ -1,6 +1,6 @@
 /** `tabpilot flow export <name> --playwright`: a saved flow as a Playwright test. */
 
-import { callerInput, resolveFlowCalls, type SavedFlow } from './flows.js';
+import { callerInput, resolveFlowCalls, type FlowTarget, type SavedFlow } from './flows.js';
 
 const lit = (value: string): string =>
   `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
@@ -47,8 +47,21 @@ export function exportPlaywright(
   const body: string[] = [];
   const write = (depth: number, line: string): void => void body.push(`${'  '.repeat(depth)}${line}`);
 
-  const locator = (target: { role: string; name: string }, names: Record<string, string>): string => {
-    const { role } = target;
+  const locator = (target: FlowTarget, names: Record<string, string>): string => {
+    const { role, nth, row } = target;
+    if (nth !== undefined || row !== undefined || role === 'generic') {
+      if (target.name === '') throw new Error(`a ${role} without a name cannot be exported`);
+      const label = expr(target.name, names, false);
+      const scope =
+        row === undefined
+          ? 'page'
+          : `page.getByRole('row').filter({ hasText: ${expr(row, names, false)} })`;
+      const found =
+        role === 'generic'
+          ? `${scope}.getByText(${label}, { exact: true })`
+          : `${scope}.getByRole(${lit(role)}, { name: ${label}, exact: true })`;
+      return nth === undefined ? found : `${found}.nth(${nth - 1})`;
+    }
     const name = expr(target.name, names, false);
     if (role === 'textbox') {
       used.add('field');

@@ -982,6 +982,44 @@ describe('TabGroupManager', () => {
     expect((await groups.tabsContext('sess_a3f')).tabs.map((tab) => tab.tabId)).toEqual([second.tabId]);
   });
 
+  it('closes only tabs the user never looked at when a session ends', async () => {
+    const { chromeApi, removed } = createTabChrome();
+    const ungrouped: number[] = [];
+    let activate: (info: { tabId: number }) => void = () => undefined;
+    const api = {
+      ...chromeApi,
+      tabs: Object.assign(chromeApi.tabs, {
+        ungroup: async (tabId: number) => void ungrouped.push(tabId),
+        onActivated: {
+          addListener: (listener: typeof activate) => {
+            activate = listener;
+          },
+        },
+      }),
+    };
+    const groups = new TabGroupManager({ chromeApi: api, cleanupDelayMs: 1_000 });
+    const meta = { agentName: 'codex' };
+    const unseen = await groups.tabsCreate('sess_a3f', 'https://example.com/unseen', false, meta);
+    const seen = await groups.tabsCreate('sess_a3f', 'https://example.com/form', false, meta);
+    const front = await groups.tabsCreate('sess_a3f', 'https://example.com/front', true, meta);
+    const loose = await chromeApi.tabs.create({ url: 'https://docs.example/', active: false });
+    await groups.tabsAdopt('sess_a3f', loose.id, true, meta);
+    activate({ tabId: seen.tabId });
+
+    await expect(groups.closeSession('sess_a3f')).resolves.toBe(true);
+    expect(removed).toEqual([unseen.tabId]);
+    expect(ungrouped).toEqual([seen.tabId, front.tabId, loose.id]);
+  });
+
+  it('keeps every tab of a pinned session when the daemon closes it', async () => {
+    const { chromeApi, removed } = createTabChrome();
+    const groups = new TabGroupManager({ chromeApi, cleanupDelayMs: 1_000 });
+    await groups.tabsCreate('sess_a3f', 'https://example.com/', false, { agentName: 'codex' });
+    await groups.pinSession('sess_a3f', true);
+    await groups.closeSession('sess_a3f');
+    expect(removed).toEqual([]);
+  });
+
   it('isolates sessions and supports create, list, close, adopt and pin', async () => {
     const { chromeApi, groupUpdates, removed } = createTabChrome();
     const groups = new TabGroupManager({ chromeApi, now: () => 10, cleanupDelayMs: 1_000 });

@@ -133,6 +133,29 @@ describe('flow drafts', () => {
     expect(buildDraft([open], meta).problems.join()).toContain('nothing to repeat');
   });
 
+  it('saves repeated and unnamed controls by place, with a note', () => {
+    const file = 'https://files.example/a.pdf?sig=redacted';
+    const draft = buildDraft(
+      [
+        open,
+        act('click', {}, { target: el('checkbox', '', { unique: false, nth: 3 }) }),
+        act('form_input', {}, { target: el('textbox', 'Weight', { unique: false, nth: 1 }) }),
+        act('form_input', {}, { target: el('textbox', 'Weight', { unique: false, nth: 2 }) }),
+        act('click', {}, { target: el('link', 'download', { unique: false, nth: 1, href: file }) }),
+      ],
+      meta,
+    );
+    expect(draft.problems).toEqual([]);
+    expect(draft.notes).toHaveLength(4);
+    expect(draft.flow['steps']).toEqual([
+      { action: 'click', target: { role: 'checkbox', name: '', nth: 3 } },
+      { action: 'fill', target: { role: 'textbox', name: 'Weight', nth: 1 }, value: '{{inputs.weight}}' },
+      { action: 'fill', target: { role: 'textbox', name: 'Weight', nth: 2 }, value: '{{inputs.weight2}}' },
+      { action: 'click', target: { role: 'link', name: 'download', nth: 1 } },
+    ]);
+    expect(finishDraft(draft, { kind: 'text', value: 'Done' }).steps).toHaveLength(4);
+  });
+
   it('gives different fields with the same words different inputs', () => {
     const draft = buildDraft(
       [

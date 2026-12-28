@@ -20,8 +20,19 @@ const InputDecl = z
   })
   .strict();
 const Target = z
-  .object({ role: z.string().min(1).max(80), name: z.string().min(1).max(160) })
-  .strict();
+  .object({
+    role: z.string().min(1).max(80),
+    name: z.string().max(160),
+    /** One of several with this role and name, counted from 1. */
+    nth: z.number().int().min(1).max(500).optional(),
+    /** Only inside the table row that contains this text. */
+    row: z.string().min(1).max(160).optional(),
+  })
+  .strict()
+  .refine((target) => target.name !== '' || target.nth !== undefined, {
+    message: 'a target without a name needs nth',
+  });
+export type FlowTarget = z.infer<typeof Target>;
 const Condition = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('text'), value: z.string().min(1) }),
   z.object({ kind: z.literal('url'), value: z.string().min(1) }),
@@ -37,13 +48,15 @@ const MIN_FLOW_EXTENSION = '0.3.0';
 const MIN_READ_EXTENSION = '0.5.0';
 /** First version that fills inputs into addresses and target names. */
 const MIN_TEMPLATE_VERSION = '0.8.0';
+/** First version that knows `nth` and `row`. An older one would ignore them and could use the wrong element. */
+const MIN_PLACE_VERSION = '0.9.4';
 const ANY_INPUT_REF = /\{\{inputs\.([a-zA-Z][a-zA-Z0-9_]*)\}\}/g;
 /** Inputs used in an address or a target name, so needed before the page opens. */
 function templateInputs(flow: { startUrl: string; steps: z.infer<typeof FlowStep>[] }): string[] {
   const texts = [
     flow.startUrl,
     ...flow.steps.flatMap((s) =>
-      s.action === 'navigate' ? [s.url] : 'target' in s && s.target !== undefined ? [s.target.name] : [],
+      s.action === 'navigate' ? [s.url] : 'target' in s && s.target !== undefined ? [s.target.name, s.target.row ?? ''] : [],
     ),
   ];
   return [...new Set(texts.flatMap((text) => [...text.matchAll(ANY_INPUT_REF)].map((m) => m[1]!)))];
@@ -85,6 +98,11 @@ const FlowStep = z.discriminatedUnion('action', [
     })
     .strict(),
 ]);
+function usesPlace(steps: z.infer<typeof FlowStep>[]): boolean {
+  return steps.some(
+    (s) => 'target' in s && (s.target?.nth !== undefined || s.target?.row !== undefined),
+  );
+}
 export const SavedFlowSchema = z
   .object({
     /** Version 2 makes `browserId` optional, so a flow can be shared. */
@@ -174,6 +192,12 @@ export const SavedFlowSchema = z
         code: 'custom',
         path: ['minTabPilotVersion'],
         message: `inputs in addresses or target names need ${MIN_TEMPLATE_VERSION} or later`,
+      });
+    if (usesPlace(flow.steps) && compareVersions(flow.minTabPilotVersion, MIN_PLACE_VERSION) < 0)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minTabPilotVersion'],
+        message: `nth and row in a target need ${MIN_PLACE_VERSION} or later`,
       });
     const outputs = new Set<string>();
     for (const [i, step] of flow.steps.entries()) {
@@ -505,7 +529,14 @@ export function fillTemplates(flow: SavedFlow, inputs: Record<string, unknown>):
       step.action === 'navigate'
         ? { ...step, url: address(step.url) }
         : 'target' in step && step.target !== undefined
-          ? { ...step, target: { ...step.target, name: fill(step.target.name, false) } }
+          ? {
+              ...step,
+              target: {
+                ...step.target,
+                name: fill(step.target.name, false),
+                ...(step.target.row === undefined ? {} : { row: fill(step.target.row, false) }),
+              },
+            }
           : step,
     ),
   };
@@ -557,7 +588,7 @@ export interface FlowResult {
 export interface StepCheck {
   step: number;
   action: string;
-  target?: { role: string; name: string };
+  target?: FlowTarget;
   status: 'found' | 'missing' | 'several' | 'not checked';
   suggestions?: FlowSuggestion[];
   note?: string;
@@ -596,9 +627,11 @@ export async function executeSavedFlow(
   let mayWrite = false;
   const skippedFlows: string[] = [];
   const outputs: FlowOutputs = {};
-  const minExtension =
-    options.onCheck !== undefined ||
-    [flow, ...(options.flows?.values() ?? [])].some((f) => f.steps.some((s) => s.action === 'extract'))
+  const allFlows = [flow, ...(options.flows?.values() ?? [])];
+  const minExtension = allFlows.some((f) => usesPlace(f.steps))
+    ? MIN_PLACE_VERSION
+    : options.onCheck !== undefined ||
+        allFlows.some((f) => f.steps.some((s) => s.action === 'extract'))
       ? MIN_READ_EXTENSION
       : MIN_FLOW_EXTENSION;
   const currentOrigin = async (): Promise<string> => {
@@ -707,7 +740,7 @@ export async function executeSavedFlow(
     tabId = id;
   };
   const look = async (
-    target: { role: string; name: string },
+    target: FlowTarget,
     waitForIt: boolean,
   ): Promise<{ count: number; suggestions: FlowSuggestion[] }> => {
     const r = await call('flow_step', {
@@ -817,8 +850,7 @@ export async function executeSavedFlow(
             tabId,
             expectedOrigin: new URL(flow.origin).origin,
             action: step.action,
-            role: step.target.role,
-            name: step.target.name,
+            ...step.target,
             ...(value === undefined ? {} : { text: value }),
           });
           if (!performed.ok) {
@@ -988,8 +1020,8 @@ function fixCommand(name: string, error: FlowRunError): string {
 export function fixFlow(
   name: string,
   stepNumber: number,
-  target: { role: string; name: string },
-): { from: { role: string; name: string }; revision: number } {
+  target: FlowTarget,
+): { from: FlowTarget; revision: number } {
   if (!Name.safeParse(name).success)
     throw new Error('flow name must be lowercase letters, digits, and hyphens');
   const flow = loadFlow(name);

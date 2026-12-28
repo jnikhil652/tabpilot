@@ -241,6 +241,8 @@ interface TabsApi {
   query?(info: TabsQuery): Promise<TabLike[]>;
   remove?(tabId: number | number[]): Promise<void>;
   group?(options: { tabIds: number[]; groupId?: number }): Promise<number>;
+  ungroup?(tabIds: number | number[]): Promise<void>;
+  onActivated?: { addListener(listener: (info: { tabId: number }) => void): void };
   update?(
     tabId: number,
     props: { url?: string; active?: boolean; autoDiscardable?: boolean },
@@ -323,6 +325,12 @@ interface SessionState {
   groupId?: number;
   tabs: Set<number>;
   /**
+   * Tabs the agent opened in the background that were never brought to the
+   * front. Only these may be closed when the session ends: any other tab may
+   * hold the user's work, such as a half-filled form.
+   */
+  closableTabs: Set<number>;
+  /**
    * The tab calls without a tab id go to: the last one opened, adopted or
    * named. Tabs open in the background, so Chrome's selected tab can't say.
    */
@@ -389,6 +397,7 @@ export class TabGroupManager {
     this.#now = options.now ?? Date.now;
     this.#logger =
       options.logger ?? ((message: string): void => void console.warn(`[tabpilot] ${message}`));
+    this.#chrome.tabs?.onActivated?.addListener(({ tabId }) => this.#keepTab(tabId));
   }
 
   /** Create (or fetch) the in-memory session record. */
@@ -498,6 +507,7 @@ export class TabGroupManager {
     await this.#placeInGroup(session, tabId);
 
     session.tabs.add(tabId);
+    if (!active && tab.active !== true) session.closableTabs.add(tabId);
     session.currentTabId = tabId;
     session.collapsed = false;
     return {
@@ -615,6 +625,7 @@ export class TabGroupManager {
     await this.#placeInGroup(session, tabId);
 
     session.tabs.add(tabId);
+    this.#keepTab(tabId);
     session.currentTabId = tabId;
     session.collapsed = false;
     this.#cancelCleanup(session);
@@ -812,14 +823,17 @@ export class TabGroupManager {
     return { collapsed: true, closeScheduled: true };
   }
 
-  /** Close a session now: remove its tabs and forget it. */
+  /**
+   * Forget a session now. Closes only tabs the user never looked at; the rest
+   * leave the group and stay open.
+   */
   async closeSession(sessionId: string): Promise<boolean> {
     const session = this.#sessions.get(sessionId);
     if (session === undefined) {
       return false;
     }
     this.#cancelCleanup(session);
-    await this.#removeTabs([...session.tabs]);
+    await this.#releaseTabs(session);
     this.#sessions.delete(sessionId);
     return true;
   }
@@ -845,6 +859,7 @@ export class TabGroupManager {
         label: meta.label ?? buildGroupLabel(sessionId, agentName),
         color,
         tabs: new Set<number>(),
+        closableTabs: new Set<number>(),
         pinned: false,
         collapsed: false,
         createdAt: this.#now(),
@@ -1055,6 +1070,36 @@ export class TabGroupManager {
     }
   }
 
+  /** The user has seen or handed over this tab, so never close it for them. */
+  #keepTab(tabId: number): void {
+    for (const session of this.#sessions.values()) {
+      session.closableTabs.delete(tabId);
+    }
+  }
+
+  async #releaseTabs(session: SessionState): Promise<void> {
+    const close: number[] = [];
+    const keep: number[] = [];
+    for (const tabId of session.tabs) {
+      const tab = await this.#tryGetTab(tabId);
+      if (tab === undefined) continue;
+      const closable =
+        !session.pinned && session.closableTabs.has(tabId) && tab.active !== true;
+      (closable ? close : keep).push(tabId);
+    }
+    const tabsApi = this.#tabs();
+    await Promise.allSettled(
+      keep.map(async (tabId) => {
+        try {
+          await tabsApi.ungroup?.(tabId);
+        } catch (cause) {
+          this.#logger(`could not ungroup tab ${tabId}: ${messageOf(cause)}`);
+        }
+      }),
+    );
+    await this.#removeTabs(close);
+  }
+
   async #removeTabs(tabIds: readonly number[]): Promise<void> {
     const tabsApi = this.#tabs();
     if (tabsApi.remove === undefined) {
@@ -1082,7 +1127,7 @@ export class TabGroupManager {
         if (session.pinned) {
           return;
         }
-        await this.#removeTabs([...session.tabs]);
+        await this.#releaseTabs(session);
         this.#sessions.delete(session.sessionId);
       })();
     }, this.#cleanupDelayMs);

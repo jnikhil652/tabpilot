@@ -8,7 +8,7 @@
 import type { JournalTarget } from '@tabpilot/protocol';
 
 import { getAccessibleName, getRole } from './a11y-tree';
-import { findExactElements } from './find';
+import { findExactElements, GENERIC_ROLE } from './find';
 import { refRegistry, type RefRegistry } from './refs';
 
 export interface RecordedAction {
@@ -25,20 +25,43 @@ const CLICK_INPUTS = new Set(['button', 'submit', 'reset', 'image', 'checkbox', 
 /** Same limit as a saved flow target. */
 const MAX_TARGET_NAME = 160;
 
+/** Roles that name one control or cell. Others are containers around it. */
+const POINTER_ROLES = new Set([
+  'columnheader', 'rowheader', 'cell', 'gridcell', 'listitem', 'treeitem', 'heading', 'img', 'group',
+]);
+
 export function describeElement(el: Element, registry: RefRegistry = refRegistry): JournalTarget {
-  const role = getRole(el) ?? '';
   const name = getAccessibleName(el);
+  const usable = name.length <= MAX_TARGET_NAME;
+  const role = getRole(el) ?? (name !== '' && usable ? GENERIC_ROLE : '');
   const href = el.tagName === 'A' ? (el as HTMLAnchorElement).href : '';
+  const matches =
+    role === '' || !usable ? [] : findExactElements(el.ownerDocument, role, name, registry);
+  const place = matches.findIndex((match) => {
+    const found = registry.resolve(match.ref);
+    return found === el || (role === GENERIC_ROLE && found !== null && el.contains(found));
+  });
+  const unique = name !== '' && matches.length === 1;
   return {
     role,
     // Longer names are the text of a whole container, which no flow can target.
-    name: name.length > MAX_TARGET_NAME ? `${name.slice(0, MAX_TARGET_NAME - 1)}…` : name,
-    unique:
-      name !== '' &&
-      name.length <= MAX_TARGET_NAME &&
-      findExactElements(el.ownerDocument, role, name, registry).length === 1,
+    name: usable ? name : `${name.slice(0, MAX_TARGET_NAME - 1)}…`,
+    unique,
+    ...(unique || place < 0 ? {} : { nth: place + 1 }),
     ...(/^https?:/.test(href) ? { href } : {}),
   };
+}
+
+/** What to call a clicked element that is not a standard control. */
+export function pointerTarget(source: Element, isPointer: (el: Element) => boolean): Element {
+  // The cursor is inherited, so every ancestor up to the clickable one has it.
+  for (let el: Element | null = source; el !== null && isPointer(el); el = el.parentElement) {
+    if (POINTER_ROLES.has(getRole(el) ?? '') && getAccessibleName(el) !== '') return el;
+  }
+  for (let el: Element | null = source; el !== null && isPointer(el); el = el.parentElement) {
+    if (getAccessibleName(el) !== '') return el;
+  }
+  return source;
 }
 
 export class Recorder {
@@ -99,7 +122,8 @@ export class Recorder {
     if (el === null) {
       // A clickable element without a role. Ordinary page clicks are ignored.
       const view = this.#doc.defaultView ?? window;
-      if (view.getComputedStyle(source).cursor === 'pointer') this.#send('click');
+      const isPointer = (node: Element): boolean => view.getComputedStyle(node).cursor === 'pointer';
+      if (isPointer(source)) this.#send('click', pointerTarget(source, isPointer));
       return;
     }
     if (el instanceof HTMLLabelElement) return; // The browser also clicks its control.

@@ -14,6 +14,8 @@ const DraftSchema = z
     draft: z.literal(true),
     /** Actions that could not be turned into a step. Saving needs this empty. */
     problems: z.array(z.string()),
+    /** Worth a look, but saving is allowed. */
+    notes: z.array(z.string()).optional(),
     suggestedCheck: z.object({ kind: z.enum(['text', 'url']), value: z.string() }).optional(),
     flow: z.record(z.string(), z.unknown()),
   })
@@ -68,6 +70,7 @@ export function buildDraft(
   meta: { name: string; description: string },
 ): FlowDraft {
   const problems: string[] = [];
+  const notes: string[] = [];
   const steps: Step[] = [];
   const inputs: SavedFlow['inputs'] = {};
   const fields = new Map<string, string>();
@@ -123,31 +126,43 @@ export function buildDraft(
       problems.push(`${where}: no element was recorded; use a ref from read_page or find`);
       continue;
     }
-    if (tool === 'click' && target.href !== undefined && !target.unique) {
-      // Several links share this name, but the address says which one it was.
+    const samePage = originOf(target.href) === origin && target.href?.includes('redacted') !== true;
+    if (tool === 'click' && target.href !== undefined && !target.unique && (samePage || target.nth === undefined)) {
+      // Several links share this name, but the address says which one it was. A
+      // download from another site is clicked instead: its address often expires.
       navigateTo(target.href, where);
       continue;
     }
-    if (target.role === '' || target.name === '' || !target.unique) {
+    const placed = target.name === '' || !target.unique;
+    if (target.role === '' || (placed && target.nth === undefined)) {
       problems.push(`${where}: ${label} is not the only match on the page`);
       continue;
     }
-    const flowTarget = { role: target.role, name: target.name };
+    const flowTarget = {
+      role: target.role,
+      name: target.name,
+      ...(placed ? { nth: target.nth } : {}),
+    };
+    if (placed)
+      notes.push(
+        `${where}: uses ${target.role} "${target.name}" number ${target.nth} on the page, whatever is there next time; in a table, add "row" with text from the right row`,
+      );
     if (tool === 'click' || typeof args['checked'] === 'boolean') {
       steps.push({ action: 'click', target: flowTarget });
       continue;
     }
     // Typing into the same field again replaces the earlier value.
-    const key = `${entry.url ?? ''}|${target.role}|${target.name}`;
+    const key = `${entry.url ?? ''}|${target.role}|${target.name}|${flowTarget.nth ?? ''}`;
     const previous = steps.at(-1);
     const repeats =
       previous?.action === 'fill' &&
       previous.target.role === target.role &&
-      previous.target.name === target.name;
+      previous.target.name === target.name &&
+      previous.target.nth === flowTarget.nth;
     if (!repeats) {
       const input = fields.get(key) ?? inputName(target.name, inputs);
       fields.set(key, input);
-      inputs[input] = { type: 'string', description: target.name.slice(0, 200) };
+      inputs[input] = { type: 'string', description: (target.name || target.role).slice(0, 200) };
       steps.push({ action: 'fill', target: flowTarget, value: `{{inputs.${input}}}` });
     }
     if (args['submit'] === true)
@@ -175,6 +190,7 @@ export function buildDraft(
   return {
     draft: true,
     problems,
+    ...(notes.length === 0 ? {} : { notes }),
     ...(suggestedCheck === undefined ? {} : { suggestedCheck }),
     flow: {
       schemaVersion: 2,

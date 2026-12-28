@@ -148,6 +148,7 @@ interface FlowPointerGuard {
   expectedOrigin: string;
   role: string;
   name: string;
+  place: Record<string, unknown>;
   originAlreadyApproved: boolean;
 }
 
@@ -1434,6 +1435,7 @@ export class ToolDispatcher {
         const fresh = await this.#content(tabId, 'find_exact', {
           role: flowGuard.role,
           name: flowGuard.name,
+          ...flowGuard.place,
         });
         if (fresh['count'] !== 1 || !Array.isArray(fresh['matches'])) {
           throw invalidArgs('flow target changed during high-risk approval');
@@ -2814,11 +2816,18 @@ export class ToolDispatcher {
       };
     }
     if (role === undefined || name === undefined) throw invalidArgs('role and name are required');
+    const nth = asNumber(args['nth']);
+    const row = asString(args['row']);
+    if (name === '' && nth === undefined) throw invalidArgs('a target without a name needs nth');
+    const place = {
+      ...(nth === undefined ? {} : { nth }),
+      ...(row === undefined ? {} : { row }),
+    };
     const exact = await this.#pollFlowPage(
       tabId,
       canonicalOrigin,
       'find_exact',
-      { role, name },
+      { role, name, ...place },
       action === 'check' && args['wait'] !== true ? 0 : FLOW_TARGET_WAIT_MS,
     );
     if (action === 'check') {
@@ -2854,6 +2863,7 @@ export class ToolDispatcher {
         expectedOrigin: canonicalOrigin,
         role,
         name,
+        place,
         originAlreadyApproved: true,
       });
     } else {
