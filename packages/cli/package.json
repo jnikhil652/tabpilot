@@ -26,6 +26,6 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
     "@tabpilot/protocol": "workspace:*",
-    "zod": "^3.0.0"
+    "zod": "^4.6.7"
   }
 }
